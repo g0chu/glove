@@ -1,5 +1,5 @@
 import type { ChatMessage, ChatResult, StreamCallbacks, ToolCall, ToolSpec } from "../llm/client.js";
-import { InterruptedError, isInterruptedError } from "../llm/client.js";
+import { InterruptedError, TruncatedResponseError, isInterruptedError, isTruncatedResponseError, observedWindowOf } from "../llm/client.js";
 import { isContextOverflowError } from "../llm/context.js";
 import { executeToolCalls, ToolRegistry, type ToolResultMessage, type ToolExecutionObserver } from "./executor.js";
 
@@ -124,11 +124,22 @@ export async function runToolTurn(messages: ChatMessage[], deps: ToolTurnDeps): 
       // An overflow (before or after executed rounds) is re-thrown as-is:
       // the turn runner shrinks the channel context and retries the model
       // call once, carrying the executed rounds in the prompt so no tool is
-      // replayed. A second overflow is the ordinary error path.
+      // replayed. A second overflow is the ordinary error path. A cut-off
+      // response is re-thrown the same way (the completed rounds travel with
+      // the retry, so no tool is replayed).
       throw err;
     }
     checkMention();
     if (res.toolCalls.length === 0) {
+      // A generation cut off before any answer text is not an empty answer:
+      // the endpoint ran out of room mid-generation (often mid-reasoning, the
+      // model having announced the answer it never got to). Report it as a
+      // distinct error so the turn runner can compact the context and retry
+      // instead of posting "the model returned no response" for an answer
+      // that was never finished.
+      if (res.content.trim() === "" && res.finishReason === "length") {
+        throw new TruncatedResponseError(observedWindowOf(res.usage));
+      }
       const out: ToolTurnOutcome = { content: res.content, toolRounds, exhausted: false };
       if (res.reasoning) out.reasoning = res.reasoning;
       return out;

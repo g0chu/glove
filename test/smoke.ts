@@ -57,7 +57,7 @@ import { MessageObservations } from "../src/bot/observations.js";
 import { ChannelActivity } from "../src/bot/quiet.js";
 import { chimeReplyChat } from "../src/bot/chime-reply.js";
 import { executeReplyChime, chimeTools, CHIME_SYSTEM_PROMPT, CHIME_TOOL_SPEC, decideChime, formatChimeNo, type ChimeChat } from "../src/bot/chime.js";
-import { InterruptedError, isInterruptedError, ModelConnectionError, LlmClient, systemInstructionMessage, type ChatMessage, type ChatResult, type ToolSpec } from "../src/llm/client.js";
+import { InterruptedError, isInterruptedError, isTruncatedResponseError, ModelConnectionError, LlmClient, systemInstructionMessage, type ChatMessage, type ChatResult, type ToolSpec } from "../src/llm/client.js";
 import { COMPACT_OUTPUT_RESERVE_TOKENS, LlamaMetrics, TurnTokens, deriveCompactionBudget, type ChatFn } from "../src/llm/metrics.js";
 import { ChannelQueue, type TurnRequest } from "../src/bot/queue.js";
 import { recordTurn } from "../src/bot/turn-record.js";
@@ -1468,6 +1468,24 @@ process.exit(0);
     );
   }
   ok("chime: a context-overflow rejection is re-thrown (the turn shrinks and retries once)");
+
+  // A decision cut off before any answer text (finish_reason "length", no
+  // tool call) is not an unusable answer: a repair would ask the same
+  // overfull context for the same cut-off answer and keep asking. It is
+  // reported instead, so the turn compacts and retries the decision once.
+  {
+    let cutOffCalls = 0;
+    const cutOff: ChimeChat = async () => {
+      cutOffCalls++;
+      return { content: "", toolCalls: [], finishReason: "length", reasoning: "Let me decide.", usage: { input: 120000, output: 4096 } };
+    };
+    await assert.rejects(
+      decideChime(cutOff, transcript),
+      (err: unknown) => isTruncatedResponseError(err) && err.observedWindow === 124096,
+    );
+    assert.equal(cutOffCalls, 1, "the cut-off decision is reported after one call, not repaired in a loop");
+  }
+  ok("chime: a decision cut off before any answer text is reported for compaction and retry");
 }
 
 // Reply chime calls are ordinary retained tool rounds, including mixed calls.
@@ -4569,6 +4587,41 @@ process.exit(0);
   assert.equal(out3.content, "hi");
   assert.equal(gotTools, undefined, "no tools argument when the registry is empty");
   ok("loop: empty registry means a plain chat");
+
+  // A generation cut off before any answer text is not an empty answer: the
+  // endpoint ran out of room mid-generation (the model often announced the
+  // answer in its reasoning and never got to it). The loop reports it as a
+  // distinct error — the turn runner compacts the context and retries —
+  // instead of returning empty content the writer would post as "the model
+  // returned no response".
+  let cutOffRequests = 0;
+  await assert.rejects(
+    runToolTurn([{ role: "user", content: "go" }], {
+      chat: async () => {
+        cutOffRequests++;
+        return { content: "", toolCalls: [], finishReason: "length", reasoning: "Let me finalize it.", usage: { input: 125423, output: 2577 } };
+      },
+      registry: new ToolRegistry(),
+      maxRounds: 3,
+    }),
+    (err: unknown) => isTruncatedResponseError(err) && err.observedWindow === 128000,
+  );
+  assert.equal(cutOffRequests, 1, "the cut-off is reported, not retried inside the loop");
+  // A complete empty answer (finish_reason "stop") is still an answer.
+  const emptyStop = await runToolTurn([{ role: "user", content: "go" }], {
+    chat: async () => ({ content: "", toolCalls: [], finishReason: "stop" }),
+    registry: new ToolRegistry(),
+    maxRounds: 1,
+  });
+  assert.equal(emptyStop.content, "");
+  // And a cut-off round that produced tool calls is an ordinary round.
+  const cutOffWithCalls = await runToolTurn([{ role: "user", content: "go" }], {
+    chat: async () => ({ content: "", toolCalls: [{ id: "t", name: "echo", arguments: "{}" }], finishReason: "length" }),
+    registry,
+    maxRounds: 1,
+  });
+  assert.equal(cutOffWithCalls.toolRounds, 1);
+  ok("loop: a generation cut off with no answer text is reported for compaction and retry");
 }
 
 // -------------------------------------------------------------- tools --
@@ -6094,6 +6147,23 @@ process.exit(0);
         res.end();
         return;
       }
+      if (url.includes("finishlength")) {
+        // Stream: the generation is cut off mid-reasoning — no answer text,
+        // no tool calls, and the final chunk reports finish_reason "length"
+        // with the tokens the request consumed.
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Let me finalize it." } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "length" }], usage: { prompt_tokens: 125423, completion_tokens: 2577 } })}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      if (url.includes("finishjson")) {
+        // Non-stream: a complete answer carrying its stop reason.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "the answer" }, finish_reason: "stop" }] }));
+        return;
+      }
       if (url.includes("tooljson")) {
         // Non-stream: whole tool_calls, arguments as a JSON object (not a string).
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -6321,6 +6391,18 @@ process.exit(0);
   assert.deepEqual(uChunk.usage, { input: 9, output: 3 }, "the usage block beats timings");
   assert.equal(full.usage, undefined, "no usage fields anywhere -> no usage");
   ok("llm: token usage parsed from responses (usage object, legacy counters, streamed timings)");
+
+  // The stop reason: an empty answer carrying finish_reason "length" is a
+  // generation cut off mid-answer, not a model that chose to say nothing.
+  const fLength = await new LlmClient({ apiUrl: `${base}/v1/finishlength`, apiKey: "none", model: "m", stream: true, timeoutMs: 5000 }).chat([]);
+  assert.equal(fLength.content, "");
+  assert.equal(fLength.finishReason, "length", "the streamed stop reason reaches the result");
+  assert.equal(fLength.usage?.input, 125423);
+  assert.equal(fLength.usage?.output, 2577);
+  const fJson = await new LlmClient({ apiUrl: `${base}/v1/finishjson`, apiKey: "none", model: "m", stream: false, timeoutMs: 5000 }).chat([]);
+  assert.equal(fJson.finishReason, "stop", "the non-stream stop reason reaches the result");
+  assert.equal(full.finishReason, undefined, "an endpoint that reports no stop reason leaves it absent");
+  ok("llm: finish_reason is captured (stream and non-stream), absent when unreported");
 
   const slowClient = new LlmClient({
     apiUrl: `${base}/v1/slow`,

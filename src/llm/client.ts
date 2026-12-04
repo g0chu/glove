@@ -129,6 +129,13 @@ export interface ChatResult {
   usage?: TokenUsage;
   /** The model's reasoning/thinking for this response, when the endpoint sent it. */
   reasoning?: string;
+  /**
+   * The endpoint's stop reason for this response (`choices[0].finish_reason`,
+   * when it reports one). `"length"` means the generation was cut off — the
+   * context filled or the completion cap was reached — so an empty `content`
+   * is an unfinished answer, not a model that chose to say nothing.
+   */
+  finishReason?: string;
 }
 
 /** OpenAI-compatible function spec (the `function` object of a `tools` entry). */
@@ -198,6 +205,8 @@ interface SseDeltaChunk {
   error?: { message?: string } | string;
   choices?: Array<{
     delta?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown; tool_calls?: SseToolCallDelta[] };
+    /** The stop reason, on the final chunk. */
+    finish_reason?: unknown;
   }>;
   /** OpenAI-style usage block (some endpoints send it in the final chunk). */
   usage?: unknown;
@@ -209,6 +218,8 @@ interface SseMessageChunk {
   error?: { message?: string } | string;
   choices?: Array<{
     message?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown; tool_calls?: SseToolCallDelta[] };
+    /** The stop reason. */
+    finish_reason?: unknown;
   }>;
   /** OpenAI-style usage block. */
   usage?: unknown;
@@ -345,6 +356,40 @@ export class InterruptedError extends Error {
 /** True when the error is a caller-initiated interruption (see InterruptedError). */
 export function isInterruptedError(err: unknown): boolean {
   return err instanceof InterruptedError;
+}
+
+/**
+ * A response that was cut off before any answer text: the endpoint reported
+ * `finish_reason: "length"` and the model produced neither text nor tool
+ * calls (often mid-reasoning — it announced the answer and never got to it).
+ * Posting that as a reply would tell the channel "the model returned no
+ * response" for an answer that was never finished, so the turn runner treats
+ * it like a context overflow: compact the channel context and retry once.
+ *
+ * `observedWindow` is what the request consumed (`usage.input +
+ * usage.output`) when the endpoint reported usage — a lower bound on the
+ * window the generation filled, used as the compaction target's window.
+ */
+export class TruncatedResponseError extends Error {
+  constructor(readonly observedWindow: number | null = null) {
+    super("model response was cut off before any answer text (finish_reason: length)");
+    this.name = "TruncatedResponseError";
+  }
+}
+
+/** True when the error is a cut-off response (see TruncatedResponseError). */
+export function isTruncatedResponseError(err: unknown): err is TruncatedResponseError {
+  return err instanceof TruncatedResponseError;
+}
+
+/** The window a cut-off response filled, from its reported usage (null when unreported). */
+export function observedWindowOf(usage: TokenUsage | undefined): number | null {
+  return usage === undefined ? null : usage.input + usage.output;
+}
+
+/** The endpoint's stop reason from a choice object, when it reports one. */
+function finishReasonOf(choice: { finish_reason?: unknown } | undefined): string | null {
+  return choice !== undefined && typeof choice.finish_reason === "string" ? choice.finish_reason : null;
 }
 
 /** Normalize one complete tool_call object (non-stream mode) into a ToolCall. */
@@ -582,6 +627,8 @@ export class LlmClient {
     if (reasoning.length > 0) result.reasoning = reasoning;
     const usage = parseUsage(data);
     if (usage) result.usage = usage;
+    const finishReason = finishReasonOf(data?.choices?.[0]);
+    if (finishReason !== null) result.finishReason = finishReason;
     return result;
   }
 
@@ -628,11 +675,14 @@ export class LlmClient {
     // The endpoint's token count, when a chunk reports it (the final chunk
     // carries it; the last report wins).
     let usage: TokenUsage | undefined;
+    // The stop reason arrives on the final chunk; the last report wins.
+    let finishReason: string | undefined;
     const finish = (): ChatResult => {
       splitter?.finish();
       const result: ChatResult = { content: full, toolCalls: [...calls.values()] };
       if (usage) result.usage = usage;
       if (fullReasoning.length > 0) result.reasoning = fullReasoning;
+      if (finishReason !== undefined) result.finishReason = finishReason;
       return result;
     };
     for (;;) {
@@ -665,6 +715,8 @@ export class LlmClient {
         }
         const u = parseUsage(json);
         if (u) usage = u;
+        const fr = finishReasonOf(json?.choices?.[0]);
+        if (fr !== null) finishReason = fr;
         const delta = json?.choices?.[0]?.delta;
         if (delta && typeof delta === "object") {
           const content = delta.content;

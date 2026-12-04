@@ -1,6 +1,6 @@
 import timers from "node:timers/promises";
 import type { ChatMessage, ChatResult, ChatRequestOptions, ToolCall, ToolSpec } from "../llm/client.js";
-import { InterruptedError, isInterruptedError, ModelConnectionError, systemInstructionMessage } from "../llm/client.js";
+import { InterruptedError, TruncatedResponseError, isInterruptedError, ModelConnectionError, observedWindowOf, systemInstructionMessage } from "../llm/client.js";
 import { isContextOverflowError } from "../llm/context.js";
 import { errMsg, log, truncate } from "../log.js";
 
@@ -144,6 +144,14 @@ export async function decideChime(
         log.info(`${prefix}chime prompt cache: ${res.usage.cachedInput}/${res.usage.input} input tokens reused`);
       }
       res = separateDecisionReasoning(res);
+      // A decision cut off before any answer text is not an unusable answer:
+      // the endpoint ran out of room mid-generation. A repair would ask the
+      // same overfull context for the same cut-off answer (and keep asking),
+      // so report it as a distinct error — the turn compacts the context and
+      // retries the decision once, like an overflow.
+      if (res.content.trim() === "" && res.toolCalls.length === 0 && res.finishReason === "length") {
+        throw new TruncatedResponseError(observedWindowOf(res.usage));
+      }
       const validation = validateDecision(res);
       if (validation.ok) {
         const decision = validation.decision;

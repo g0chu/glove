@@ -13,7 +13,7 @@ import { fetchFreshMessages, reconcileMessageIds } from "./bot/refresh.js";
 import { ChannelActivity } from "./bot/quiet.js";
 import { CLEAR_CONFIRMATION, isClearCommand, isMentionOf, isTrackable, replaceMention } from "./bot/router.js";
 import { ResponseWriter, SAFE_MENTIONS, type PartialGeneration, type PostedReply } from "./bot/writer.js";
-import { LlmClient, InterruptedError, isInterruptedError, systemInstructionMessage, type ChatMessage } from "./llm/client.js";
+import { LlmClient, InterruptedError, isInterruptedError, isTruncatedResponseError, systemInstructionMessage, type ChatMessage } from "./llm/client.js";
 import { ChatPersistence } from "./llm/persist.js";
 import { ConversationArchive } from "./llm/archive.js";
 import { archiveChat } from "./llm/archived-chat.js";
@@ -39,6 +39,17 @@ import { activityLines } from "./tools/activity.js";
 import { buildTools } from "./tools/index.js";
 import { connectMcpServers } from "./tools/mcp.js";
 import { runToolTurn, type ToolRound, type ToolTurnOutcome } from "./tools/loop.js";
+
+/**
+ * True when a model failure is a response cut off before any answer text
+ * (finish_reason: length) rather than the endpoint's context-overflow
+ * rejection. Both mean "the generation ran out of room" and take the same
+ * recovery route, but only an overflow rejection carries the window in its
+ * message — a cut-off reports what the request consumed instead.
+ */
+function isCutOff(err: unknown): boolean {
+  return isTruncatedResponseError(err) && !isContextOverflowError(err);
+}
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -693,7 +704,7 @@ async function main(): Promise<void> {
               decision = await decisionOver(messages);
             } catch (err) {
               if (isInterruptedError(err)) throw err; // the turn handles the quiet-wait + retry
-              if (!isContextOverflowError(err)) throw err; // defensive: decideChime re-throws overflows only
+              if (!isContextOverflowError(err) && !isTruncatedResponseError(err)) throw err; // defensive: decideChime re-throws overflows and cut-offs only
               // The transcript did not fit the model's context (the channel
               // outgrew the window since the last measurement): the endpoint
               // rejected it before generating. A decision over a compacted
@@ -703,7 +714,7 @@ async function main(): Promise<void> {
               // newest message, so compact, rebuild the transcript, and
               // retry the decision once; a second overflow falls through to
               // the silent path below.
-              const window = contextWindowFromOverflowError(err);
+              const window = isTruncatedResponseError(err) ? err.observedWindow : contextWindowFromOverflowError(err);
               // The context must fit the smaller of the compaction budget
               // and the window minus the completion headroom (the budget
               // alone may sit at or above the window).
@@ -716,7 +727,7 @@ async function main(): Promise<void> {
               // the summary cannot be written.
               const compacted = await compactChannelContext(context, ctxOpts, turn.id, target);
               log.warn(
-                `chime decision in ${channelId} overfilled the model's context (${errMsg(err)}); ${compacted.compacted ? `compacted it to a summary + ${context.length} recent message(s)` : "compaction could not apply"}; retrying the decision once`,
+                `chime decision in ${channelId} ${isCutOff(err) ? "was cut off before any answer text (the generation ran out of room)" : `overfilled the model's context (${errMsg(err)})`}; ${compacted.compacted ? `compacted it to a summary + ${context.length} recent message(s)` : "compaction could not apply"}; retrying the decision once`,
               );
               const rebuilt = await buildChannelContext(textChannel, context, turn.id, ctxOpts);
               if (rebuilt === null) {
@@ -740,7 +751,9 @@ async function main(): Promise<void> {
                 decision = await decisionOver(messages);
               } catch (err2) {
                 if (isInterruptedError(err2)) throw err2;
-                log.warn(`chime decision in ${channelId} still overfilled after compaction (${errMsg(err2)}); staying silent`);
+                log.warn(
+                  `chime decision in ${channelId} still ${isCutOff(err2) ? "was cut off" : "overfilled"} after compaction (${errMsg(err2)}); staying silent`,
+                );
                 decision = null;
               }
             }
@@ -833,7 +846,10 @@ async function main(): Promise<void> {
             outcome = await runModel(messages);
           } catch (err) {
             // The request did not fit the model's context: the endpoint
-            // rejected it before generating. Main route: compact the context
+            // rejected it before generating — or the generation was cut off
+            // before any answer text (finish_reason: length), the same lack of
+            // room reported after the fact, with the request's own consumed
+            // tokens as the window. Main route: compact the context
             // — fold the older entries into a model-written summary (the
             // mention protected, never folded). The summary call fits
             // whenever only the turn's live prompt overfilled the window
@@ -844,8 +860,8 @@ async function main(): Promise<void> {
             // and below when the compacted retry overfills anyway. A second
             // overflow (e.g. the mention alone is too big) is a clear error
             // on the path below.
-            if (!isContextOverflowError(err)) throw err;
-            const window = contextWindowFromOverflowError(err);
+            if (!isContextOverflowError(err) && !isTruncatedResponseError(err)) throw err;
+            const window = isTruncatedResponseError(err) ? err.observedWindow : contextWindowFromOverflowError(err);
             // The context must fit the smaller of the compaction budget and
             // the window minus the completion headroom — the budget alone may
             // sit at or above the window (a manual value, or the fallback
@@ -870,7 +886,7 @@ async function main(): Promise<void> {
             // summary cannot be written.
             const compacted = await compactChannelContext(context, ctxOpts, turn.id, target);
             log.warn(
-              `turn in ${channelId} overfilled the model's context (${errMsg(err)}); ${compacted.compacted ? `compacted it to a summary + ${context.length} recent message(s)` : "compaction could not apply"}; retrying once${rounds.length > 0 ? ` with the ${rounds.length} completed tool round(s) carried in the prompt` : ""}`
+              `turn in ${channelId} ${isCutOff(err) ? "had its answer cut off before any text (the generation ran out of room)" : `overfilled the model's context (${errMsg(err)})`}; ${compacted.compacted ? `compacted it to a summary + ${context.length} recent message(s)` : "compaction could not apply"}; retrying once${rounds.length > 0 ? ` with the ${rounds.length} completed tool round(s) carried in the prompt` : ""}`
             );
             const rebuilt = await buildChannelContext(textChannel, context, turn.id, ctxOpts);
             if (rebuilt === null) {
@@ -883,6 +899,15 @@ async function main(): Promise<void> {
               // the model sees its own results and does not re-run the tools.
               outcome = await runModel(rebuilt, rounds);
             } catch (err2) {
+              if (isCutOff(err2)) {
+                // The compacted retry was cut off too. Compacting further is
+                // guesswork — the cause may be a completion cap rather than
+                // the context — so stop here instead of dropping history for
+                // it; the completed rounds stay archived.
+                throw new Error(
+                  `the model's answer was cut off again after compaction${rounds.length > 0 ? "; the completed tool results were retained" : ""}`,
+                );
+              }
               if (!isContextOverflowError(err2)) throw err2;
               // Fail-safe: the compacted (or trimmed) context still
               // overfilled the window — drop the oldest entries without a
@@ -914,6 +939,11 @@ async function main(): Promise<void> {
               try {
                 outcome = await runModel(shrunk, rounds);
               } catch (err3) {
+                if (isCutOff(err3)) {
+                  throw new Error(
+                    `the model's answer was cut off again after the shrink${rounds.length > 0 ? "; the completed tool results were retained" : ""}`,
+                  );
+                }
                 if (isContextOverflowError(err3)) {
                   throw new Error(
                     `the turn still overfilled the model's context after the shrink (${errMsg(err3)})${rounds.length > 0 ? "; the completed tool results were retained" : ""}`,

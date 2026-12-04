@@ -144,6 +144,27 @@ async function run(): Promise<void> {
     const reply = requests[0];
     assert(reply.some((message) => String(message.content).includes("Decision complete: no reply to this message.")), "historical decisions remain intact");
     assert(reply.some((message) => String(message.content).includes("@Glove reply with chime disabled")), "the trigger is the reply request's newest message");
+
+    // A generation cut off before any answer text (finish_reason "length", no
+    // tool call) is not an empty answer — it is the endpoint running out of
+    // room mid-generation. The turn recovers (compacting the context when it
+    // can) and retries instead of posting "the model returned no response".
+    {
+      const count = requests.length;
+      duringChat = async () => ({
+        content: "",
+        toolCalls: [],
+        finishReason: "length",
+        reasoning: "Let me finalize it.",
+        usage: { input: 1000, output: 500 },
+      });
+      create("950", "<@bot> answer cut off mid-generation");
+      await advance(9999);
+      assert(requests.length >= count + 2, "the cut-off reply is retried, not accepted as an empty answer");
+      const botTexts = [...history.values()].filter((m) => m.author.bot).map((m) => String(m.content));
+      assert(!botTexts.some((m) => m.includes("the model returned no response")), "a cut-off is never posted as an empty answer");
+      assert(entries().some((e) => e.content.includes("cut off mid-generation")), "the turn's trigger stays in the context");
+    }
     process.emit("SIGTERM");
     return;
   }
