@@ -12,9 +12,12 @@ export interface ToolsSetup {
   registry: ToolRegistry;
   clients: Array<{ abort(): void }>;
   /**
-   * System prompt note listing exactly the registered tool families (null
-   * when nothing is registered). Only registered families are advertised:
-   * the model must not claim tools it does not have.
+   * A note listing exactly the registered tool families (null when nothing
+   * is registered). Generated for inspection and tests — it is deliberately
+   * NOT appended to `MODEL_SYSTEM_PROMPT`: the tool definitions on the wire
+   * already advertise the families, and a second, differently-worded list in
+   * the prompt would only contradict them. Only registered families are
+   * listed, so nothing ever claims a tool the model does not have.
    */
   systemNote: string | null;
 }
@@ -119,6 +122,8 @@ export function buildTools(cfg: Config): ToolsSetup {
     bullets.push("- memory: save, read, search, list or delete persistent named notes shared across bot conversations.");
     rules.push("Search relevant memory before relying on remembered facts; include user/channel identity in note keys when appropriate.");
   }
+  // Built but not shipped (see ToolsSetup.systemNote): the wire's tool
+  // definitions are the model's only tool list.
   const systemNote = bullets.length
     ? [
         "You have tools. Use them instead of guessing when a question needs information you do not have:",
