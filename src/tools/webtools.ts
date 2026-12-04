@@ -1,4 +1,5 @@
 import type { ToolSpec } from "../llm/client.js";
+import { capResult } from "./cap.js";
 import type { ToolRegistry } from "./executor.js";
 import { argInt, argString } from "./executor.js";
 import { FetchCache } from "./web/cache.js";
@@ -50,11 +51,14 @@ export class WebTools {
     this.cache = new FetchCache(opts.cacheTtlMs, opts.cacheMaxEntries);
   }
 
-  /** Hard-cap one tool result before it is handed to the model. */
+  /**
+   * Hard-cap one tool result before it is handed to the model. The marker says
+   * what was cut and by how much: a bare "…[truncated]" leaves the model
+   * guessing whether it is reading the whole page, the first half of it, or
+   * something in between — and it will often answer as though it had.
+   */
   private cap(text: string): string {
-    return text.length > this.opts.maxResultChars
-      ? `${text.slice(0, this.opts.maxResultChars)}\n…[truncated]`
-      : text;
+    return capResult(text, this.opts.maxResultChars);
   }
 
   /** Search the web; returns a formatted result list for the model. */
@@ -89,7 +93,9 @@ export class WebTools {
     this.active.add(controller);
     try {
       const cached = this.cache.get(url);
-      if (cached) return this.format(url, cached);
+      // A cached body carries the timestamp of the fetch that produced it, so
+      // the result can say how old it is rather than passing it off as fresh.
+      if (cached) return this.format(url, cached, true);
       const fetched = await pinnedFetch(url, {
         timeoutMs: this.opts.timeoutMs,
         maxBytes: this.opts.fetchMaxBytes,
@@ -108,10 +114,16 @@ export class WebTools {
         content,
         final_url: fetched.finalUrl,
         method: "http",
+        status: fetched.status,
+        contentType: fetched.headers["content-type"] ?? "",
+        // The transport cap only: the extraction cap is reported separately by
+        // `cap()`, and a result can be complete on the wire yet cut on the way
+        // to the model.
         truncated: fetched.truncated,
+        fetchedAt: Date.now(),
       };
       this.cache.put(url, result);
-      return this.format(url, result);
+      return this.format(url, result, false);
     } finally {
       this.active.delete(controller);
     }
@@ -129,15 +141,29 @@ export class WebTools {
     this.active.clear();
   }
 
-  private format(url: string, r: Record<string, unknown>): string {
+  private format(url: string, r: Record<string, unknown>, cached: boolean): string {
     const content = asString(r.content);
     const title = asString(r.title).trim();
     const finalUrl = asString(r.final_url).trim() || url;
     const via = asString(r.method).trim() || "http";
-    const truncated = r.truncated === true ? "yes" : "no";
+    // What the page actually was: the status confirms the fetch succeeded
+    // (rather than being served from a stale entry), the content type says
+    // whether the extractor read something it was built for, and the age says
+    // how current the body is.
+    const status = typeof r.status === "number" ? `HTTP ${String(r.status)}` : "";
+    const contentType = asString(r.contentType).split(";")[0].trim();
+    const facts = [via, status, contentType === "" ? "" : `type: ${contentType}`]
+      .filter((f) => f.length > 0)
+      .join(" | ");
+    const freshness = cached
+      ? ` | cached ${String(Math.max(0, Math.round((Date.now() - (typeof r.fetchedAt === "number" ? r.fetchedAt : Date.now())) / 1000)))}s ago (the page may have changed since)`
+      : " | fetched now";
+    const truncated = r.truncated === true
+      ? "yes (the download stopped at the byte cap — the page continues past what is shown)"
+      : "no";
     const header = title
-      ? `Fetched ${finalUrl}\nTitle: ${title}\nMethod: ${via} | truncated: ${truncated}`
-      : `Fetched ${finalUrl}\nMethod: ${via} | truncated: ${truncated}`;
+      ? `Fetched ${finalUrl}\nTitle: ${title}\n${facts} | truncated: ${truncated}${freshness}`
+      : `Fetched ${finalUrl}\n${facts} | truncated: ${truncated}${freshness}`;
     return this.cap(`${header}\n\n${content}`);
   }
 }

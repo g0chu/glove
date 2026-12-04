@@ -13,7 +13,7 @@
 
 import type { MessageAttachmentLike } from "../llm/client.js";
 import { isImageAttachment } from "../llm/client.js";
-import { humanBytes, isDiscordCdnUrl } from "./images.js";
+import { downloadFailureNote, humanBytes, isDiscordCdnUrl, isTransientAttachmentFailure } from "./images.js";
 import type { AttachmentStore } from "./attachment-store.js";
 
 /** One downloaded file, ready to inline into the message's context text. */
@@ -24,6 +24,12 @@ export interface AttachmentFile {
 
 /** What one message's attachments produced: file blocks plus skip notes. */
 export interface FileDownload {
+  /**
+   * True when at least one failure was transient (a network error, a timeout,
+   * an HTTP 429 or 5xx) — the caller must then leave the result unfrozen so
+   * the next turn tries again instead of keeping a stale "not sent" note.
+   */
+  retryable: boolean;
   files: AttachmentFile[];
   /** One short Discord-italic note per attachment that could not be sent. */
   notes: string[];
@@ -99,6 +105,7 @@ export async function fetchMessageFiles(
   const fetchImpl = opts.fetchImpl ?? ((url: string, init?: RequestInit) => fetch(url, init));
   const files: AttachmentFile[] = [];
   const notes: string[] = [];
+  let retryable = false;
   const note = (att: MessageAttachmentLike, why: string): void => {
     notes.push(`*[attachment "${att.name}" not sent: ${why}]*`);
   };
@@ -126,13 +133,15 @@ export async function fetchMessageFiles(
       if (!buf) {
         const res = await fetchImpl(att.url, { signal: controller.signal });
         if (!res.ok) {
-          note(att, `download failed (HTTP ${res.status})`);
+          note(att, downloadFailureNote(res.status));
+          if (isTransientAttachmentFailure(res.status)) retryable = true;
           continue;
         }
         buf = Buffer.from(await res.arrayBuffer());
       }
     } catch {
-      note(att, controller.signal.aborted ? "download timed out" : "download failed");
+      note(att, controller.signal.aborted ? "download timed out — retrying next turn" : "download failed — retrying next turn");
+      retryable = true;
     } finally {
       clearTimeout(timer);
     }
@@ -150,5 +159,5 @@ export async function fetchMessageFiles(
     const content = buf.toString("utf8").replace(/^\uFEFF/, "");
     files.push({ text: formatFileBlock(att, buf.byteLength, content) });
   }
-  return { files, notes };
+  return { files, notes, retryable };
 }

@@ -1,4 +1,5 @@
 import { ChannelType, type Message } from "discord.js";
+import { mentionMaps, nonTextExtras, withExtras } from "./payload.js";
 
 /**
  * A message is *trackable* when it is worth considering at all: it is in a
@@ -43,20 +44,36 @@ export function isMentionOf(message: Message, botId: string): boolean {
  * mentioned, only see the rest of the message.
  */
 export function replaceMention(message: Message, botId: string, botName: string): string {
-  const names = new Map<string, string>();
-  for (const user of message.mentions.users.values()) {
-    names.set(user.id, message.mentions.members?.get(user.id)?.displayName ?? user.username);
-  }
+  // The same transform the seed and the edit sync apply: user mentions become
+  // names, role/channel mentions become their rendered form, and whatever
+  // Discord carries outside `content` (embeds, stickers, polls, reply
+  // references) becomes a note. Committing only `content` would store a
+  // message whose embed was its whole message as nothing at all.
+  const { names, tokens } = mentionMaps(message);
   names.set(botId, botName);
-  return replaceMentionText(message.content, botId, botName, names);
+  return withExtras(replaceMentionText(message.content, botId, botName, names, tokens), nonTextExtras(message));
 }
 
 /** The replaceMention transform on a bare content string (fetched messages, tests). */
-export function replaceMentionText(text: string, botId: string, botName: string, names?: ReadonlyMap<string, string>): string {
-  return text.replace(/<@!?([A-Za-z0-9-]+)>/g, (mention, id: string) => {
-    const name = id === botId ? botName : names?.get(id);
-    return name === undefined ? mention : `@${name}`;
-  }).trim();
+export function replaceMentionText(
+  text: string,
+  botId: string,
+  botName: string,
+  names?: ReadonlyMap<string, string>,
+  tokens?: ReadonlyMap<string, string>,
+): string {
+  return text
+    .replace(/<(?:@[!&]?|#)([A-Za-z0-9-]+)>/g, (mention, id: string) => {
+      // Role (`<@&id>`) and channel (`<#id>`) mentions carry their rendered
+      // form from the caller; an unresolved one stays as the raw token rather
+      // than being dropped or guessed.
+      const literal = tokens?.get(mention);
+      if (literal !== undefined) return literal;
+      if (mention.startsWith("<@&")) return mention;
+      const name = id === botId ? botName : names?.get(id);
+      return name === undefined ? mention : `@${name}`;
+    })
+    .trim();
 }
 
 /**

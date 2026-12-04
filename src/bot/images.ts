@@ -27,6 +27,13 @@ export interface ImageDownload {
   images: AttachmentImage[];
   /** One short Discord-italic note per attachment that could not be sent. */
   notes: string[];
+  /**
+   * True when at least one failure was transient (a network error, a timeout,
+   * an HTTP 429 or 5xx). The caller must then leave the result **unfrozen**:
+   * a note that said "not sent" once would otherwise stay for the life of the
+   * entry even though the attachment arrives on the next turn.
+   */
+  retryable: boolean;
 }
 
 /** Injectable fetch (tests pass a fake; production uses the native fetch). */
@@ -51,6 +58,23 @@ export interface FetchImagesOptions {
   skipNonImages?: boolean;
 }
 
+/**
+ * Whether a download failure is worth retrying on a later turn. A timeout, a
+ * network error, a rate limit or a server error is the CDN's problem rather
+ * than the attachment's: the note says so, and the caller leaves the result
+ * unfrozen so the next turn tries again. A 404 (an expired URL with no
+ * archived bytes) and every size/type limit are permanent.
+ */
+export function isTransientAttachmentFailure(status: number | null): boolean {
+  if (status === null) return true; // a network error or a timeout
+  return status === 429 || status >= 500;
+}
+
+/** The note text for a failed download: the reason, plus the retry promise. */
+export function downloadFailureNote(status: number | null): string {
+  const why = status === null ? "download failed" : `download failed (HTTP ${String(status)})`;
+  return isTransientAttachmentFailure(status) ? `${why} — retrying next turn` : why;
+}
 /** Only Discord's own CDN is a trusted attachment source. */
 const CDN_HOST = "cdn.discordapp.com";
 const DOWNLOAD_TIMEOUT_MS = 30_000;
@@ -89,6 +113,7 @@ export async function fetchMessageImages(
   const fetchImpl = opts.fetchImpl ?? ((url: string, init?: RequestInit) => fetch(url, init));
   const images: AttachmentImage[] = [];
   const notes: string[] = [];
+  let retryable = false;
   const note = (att: MessageAttachmentLike, why: string): void => {
     notes.push(`*[attachment "${att.name}" not sent: ${why}]*`);
   };
@@ -123,13 +148,15 @@ export async function fetchMessageImages(
       if (!buf) {
         const res = await fetchImpl(att.url, { signal: controller.signal });
         if (!res.ok) {
-          note(att, `download failed (HTTP ${res.status})`);
+          note(att, downloadFailureNote(res.status));
+          if (isTransientAttachmentFailure(res.status)) retryable = true;
           continue;
         }
         buf = Buffer.from(await res.arrayBuffer());
       }
     } catch {
-      note(att, controller.signal.aborted ? "download timed out" : "download failed");
+      note(att, controller.signal.aborted ? "download timed out — retrying next turn" : "download failed — retrying next turn");
+      retryable = true;
     } finally {
       clearTimeout(timer);
     }
@@ -143,5 +170,5 @@ export async function fetchMessageImages(
     if (!cached) opts.storage?.save(att, buf);
     images.push({ url: `data:${mime};base64,${buf.toString("base64")}` });
   }
-  return { images, notes };
+  return { images, notes, retryable };
 }

@@ -12,6 +12,7 @@ import { QueueStore, type TurnRequest } from "./bot/queue.js";
 import { fetchFreshMessages, reconcileMessageIds } from "./bot/refresh.js";
 import { ChannelActivity } from "./bot/quiet.js";
 import { CLEAR_CONFIRMATION, isClearCommand, isMentionOf, isTrackable, replaceMention } from "./bot/router.js";
+import { ROUND_LIMIT_NOTE } from "./bot/ui-lines.js";
 import { ResponseWriter, SAFE_MENTIONS, type PartialGeneration, type PostedReply } from "./bot/writer.js";
 import { LlmClient, InterruptedError, isInterruptedError, isTruncatedResponseError, systemInstructionMessage, type ChatMessage } from "./llm/client.js";
 import { ChatPersistence } from "./llm/persist.js";
@@ -958,7 +959,7 @@ async function main(): Promise<void> {
           }
           const finalText =
             outcome.exhausted && outcome.content.trim() === ""
-              ? "*(stopped: the model kept requesting tools past the round limit)*"
+              ? ROUND_LIMIT_NOTE
               : outcome.content;
           if (attemptController.signal.aborted) throw new InterruptedError();
           const posted = await writer.finish(finalText);
@@ -980,7 +981,11 @@ async function main(): Promise<void> {
             // a newer turn supersedes this one or it should continue over
             // freshly built context.
             const carried = await writer.interrupt();
-            carriedPartial = carried;
+            // Keep the most recent partial that was actually produced: an
+            // attempt interrupted before it streamed anything contributes no
+            // partial, and overwriting with null would lose text the model had
+            // already written and never delivered.
+            if (carried !== null) carriedPartial = carried;
             log.info(
               `turn in ${channelId}: interrupted by channel activity (attempt ${attempt + 1})${carried ? " — the partial generation is carried into the retry" : ""}; waiting for the channel to go quiet (${cfg.discord.messageStableMs}ms)`,
             );
@@ -1129,6 +1134,7 @@ async function main(): Promise<void> {
           contentType: a.contentType ?? null,
         })),
         message.author.bot,
+        message.author.id,
       );
     }
     ctx.updateReactions(message.id, snapshotReactions(message));
@@ -1400,6 +1406,7 @@ async function main(): Promise<void> {
   client.on("messageDeleteBulk", (messages, channel) => {
     if (stopping) return;
     const conv = conversationFor(channel.id);
+    const deleted: string[] = [];
     for (const m of messages.values()) {
       if (channel.type === ChannelType.GuildText && (cfg.discord.guildId === "" || channel.guildId === cfg.discord.guildId)) {
         noteLiveMessage(m.id);
@@ -1407,8 +1414,12 @@ async function main(): Promise<void> {
         if (m.author?.id !== client.user?.id) channelActivity.touch(channel.id);
       }
       gate.drop(m.id);
-      conv?.removeById(m.id);
+      deleted.push(m.id);
     }
+    // One tombstone for the whole purge, not one per message: a context
+    // littered with delete markers says less about the conversation than the
+    // conversation itself.
+    if (deleted.length > 0) conv?.removeMany(deleted);
   });
 
   // Renames change identity labels, not history ownership or message order.
@@ -1427,6 +1438,26 @@ async function main(): Promise<void> {
       refreshChannelIdentity(contexts.get(channel.id), channel);
       channelActivity.touch(channel.id);
     }
+  });
+
+  /**
+   * Relabel one author's entries after a Discord rename. Display names are
+   * captured at commit time, so without this a member who changes their guild
+   * nickname keeps the old name in every entry the model has already read —
+   * one person under two names, or a name pointing at the wrong person after a
+   * rename. The author *id* is what matches, so no other author is touched.
+   */
+  const relabelAuthor = (authorId: string, name: string): void => {
+    if (stopping || authorId.length === 0 || name.length === 0) return;
+    let touched = 0;
+    for (const channelId of contexts.channelIds()) {
+      if (!contexts.has(channelId)) continue;
+      if (contexts.get(channelId).renameAuthor(authorId, name) > 0) touched++;
+    }
+    if (touched > 0) log.info(`relabeled author ${authorId} as "${name}" in ${String(touched)} channel context(s)`);
+  };
+  client.on("guildMemberUpdate", (_oldMember, member) => {
+    relabelAuthor(member.id, member.displayName);
   });
 
   // A deleted channel's context and pending messages are gone; forget them

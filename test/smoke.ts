@@ -35,7 +35,7 @@ import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { ChannelType, type GuildTextBasedChannel, type Message } from "discord.js";
 import { parseConfig } from "../src/config.js";
-import { CLEAR_CONFIRMATION, isClearCommand, isMentionOf, isTrackable, replaceMentionText } from "../src/bot/router.js";
+import { CLEAR_CONFIRMATION, isClearCommand, isMentionOf, isTrackable, replaceMention, replaceMentionText } from "../src/bot/router.js";
 import { ChannelContext, ChannelContextStore, COMPACTION_SYSTEM_PROMPT, contextWindowFromOverflowError, estimateTokens, isContextOverflowError, requestTokensFromOverflowError, type ContextEntry } from "../src/llm/context.js";
 import { ChatPersistence } from "../src/llm/persist.js";
 import { ConversationArchive, type ArchiveRecord } from "../src/llm/archive.js";
@@ -65,7 +65,8 @@ import { ResponseWriter, splitForDiscord } from "../src/bot/writer.js";
 import { sanitizeForDiscord } from "../src/bot/format.js";
 import { fetchMessageImages, isDiscordCdnUrl, type ImageFetch, type MessageAttachmentLike } from "../src/bot/images.js";
 import { fetchMessageFiles, fenceFor, isProbablyText, type FileFetch } from "../src/bot/files.js";
-import { buildChannelContext, compactChannelContext, refreshChannelIdentity, contextToMessages, dayMarker, mergeDiscordHistory, prefixEndIndex, syncMessageUpdate, timeLabel, type ContextOptions, type MessageLike } from "../src/bot/context.js";
+import { buildChannelContext, compactChannelContext, refreshChannelIdentity, contextToMessages, dayMarker, mergeDiscordHistory, prefixEndIndex, syncMessageUpdate, timeLabel, toSeedEntry, nonTextExtras, mentionMaps, type ContextOptions, type MessageLike } from "../src/bot/context.js";
+import { EMPTY_REPLY_NOTE, ROUND_LIMIT_NOTE, GENERATION_FAILED_NOTE, generationFailedNote, isBotUiLine } from "../src/bot/ui-lines.js";
 import { ToolRegistry, executeToolCalls, parseToolArgs, argString, argOptionalString, argInt } from "../src/tools/executor.js";
 import { runToolTurn, type ToolRound } from "../src/tools/loop.js";
 import { formatToolCall, activityLines } from "../src/tools/activity.js";
@@ -75,6 +76,7 @@ import { resolveUrl } from "../src/tools/web/ssrf.js";
 import { FetchCache } from "../src/tools/web/cache.js";
 import { extractTitle, extractContent } from "../src/tools/web/extract.js";
 import { WebTools, registerWebTools } from "../src/tools/webtools.js";
+import { capResult } from "../src/tools/cap.js";
 import { searchDuckDuckGo, unwrapDdgHref } from "../src/tools/web/search.js";
 import { resolveInWorkspace } from "../src/tools/file/paths.js";
 import * as fileOps from "../src/tools/file/ops.js";
@@ -573,6 +575,27 @@ process.exit(0);
   assert.equal(replaceMentionText("hi <@123> and <@!456>", "bot1", "Glove", new Map([["123", "Alice"], ["456", "Bobby"]])), "hi @Alice and @Bobby", "mentioned users resolve to their names");
   assert.equal(replaceMentionText("hello", "bot1", "Glove"), "hello", "no mention: unchanged (still trimmed)");
   ok("router: replaceMentionText replaces the bot's mention with its Discord name (@Name)");
+
+  // The live commit path applies the same transform the seed and the edit sync
+  // do: whatever Discord carries outside `content` becomes a note, so a
+  // message whose embed was its whole message does not commit as nothing.
+  {
+    const embedMessage = {
+      content: "",
+      mentions: {
+        users: { values: () => [{ id: "bot1", username: "Glove" }].values() },
+        members: { get: () => undefined },
+        roles: { values: () => [{ id: "r1", name: "admins" }].values() },
+        channels: { values: () => [{ id: "c1", name: "general" }].values() },
+      },
+      embeds: [{ title: "Build #42", description: "passed", author: { name: "CI" } }],
+    } as unknown as Message;
+    const committed = replaceMention(embedMessage, "bot1", "Glove");
+    assert.equal(committed, "*[embed by CI: Build #42 — passed]*", "an embed-only message commits as its note");
+    const roleMessage = { content: "<@&r1> look at <#c1>", mentions: { users: { values: () => [].values() }, members: null, roles: { values: () => [{ id: "r1", name: "admins" }].values() }, channels: { values: () => [{ id: "c1", name: "general" }].values() } } } as unknown as Message;
+    assert.equal(replaceMention(roleMessage, "bot1", "Glove"), "@admins look at #general");
+    ok("router: the live commit renders embeds and role/channel mentions too");
+  }
 }
 
 // ----------------------------------------------------------------- gate --
@@ -2137,6 +2160,96 @@ process.exit(0);
     ok("seed: a mention of the bot is replaced by its Discord name (never stripped to nothing)");
   }
 
+  // Discord carries most of a message outside its `content`: embeds, stickers,
+  // polls and reply references. Without a note for each, such messages
+  // contributed nothing at all and the model saw an unexplained hole where a
+  // human saw a card, a sticker or a quote.
+  {
+    const extras = nonTextExtras({
+      embeds: [{ title: "Release notes", description: "Version 2 is out.\nLong body", author: { name: "GitHub" } }],
+      stickers: { values: () => [{ name: "party wave" }].values() },
+      poll: { question: { text: "Which release?" } },
+      reference: { messageId: "999" },
+    });
+    assert.equal(extras.length, 4);
+    assert.match(String(extras[0]), /^\*\[embed by GitHub: Release notes — Version 2 is out\. Long body\]\*$/, String(extras[0]));
+    assert.equal(extras[1], '*[sticker "party wave"]*');
+    assert.equal(extras[2], "*[poll: Which release?]*");
+    assert.equal(extras[3], "*[reply to message 999]*");
+    // An embed with nothing to say still says something happened.
+    assert.deepEqual(nonTextExtras({ embeds: [{}] }), ["*[embed]*"]);
+    assert.deepEqual(nonTextExtras({}), []);
+    // A huge description is clipped rather than flooding the context.
+    const huge = nonTextExtras({ embeds: [{ description: "x".repeat(5000) }] })[0];
+    assert.ok(huge.length < 400, `the clipped embed note is bounded (${String(huge.length)})`);
+    ok("context: embeds, stickers, polls and reply references become notes");
+
+    // Role and channel mentions resolve to names; an unresolved token stays
+    // raw rather than becoming a snowflake the model cannot read.
+    const { names, tokens } = mentionMaps({
+      mentions: {
+        users: { values: () => [{ id: "u1", username: "alice" }].values() },
+        members: { get: (id: string) => (id === "u1" ? { displayName: "Alice" } : undefined) },
+        roles: { values: () => [{ id: "r1", name: "admins" }].values() },
+        channels: { values: () => [{ id: "c1", name: "general" }].values() },
+      },
+    });
+    assert.equal(names.get("u1"), "Alice");
+    assert.equal(replaceMentionText("ping <@&r1> in <#c1> and <@u2>", "bot", "Glove", names, tokens), "ping @admins in #general and <@u2>");
+    ok("context: role and channel mentions render as names, unresolved tokens stay raw");
+
+    // The bot's own UI lines — including its failure and limit notes — never
+    // enter the model context: a restart seed must not import the bot's error
+    // text as though the bot had said it.
+    for (const line of [
+      EMPTY_REPLY_NOTE,
+      ROUND_LIMIT_NOTE,
+      GENERATION_FAILED_NOTE,
+      generationFailedNote("the endpoint said no"),
+      "🔧 *… 3 earlier activity lines …*",
+      "🔕 *chime: no — nothing to add*",
+      "🧹 *cleared*",
+    ]) assert.ok(isBotUiLine(line), `a UI line is recognized: ${line}`);
+    assert.ok(!isBotUiLine("Alice: hello"), "a human message is not a UI line");
+    assert.equal(toSeedEntry({ id: "e1", content: generationFailedNote("boom"), author: { id: "a", bot: true, name: "Glove" }, attachments: [], createdTimestamp: 7 }, "a", "Glove"), null, "the bot's own failure note never seeds");
+    assert.ok(toSeedEntry({ id: "e2", content: generationFailedNote("boom"), author: { id: "other", bot: true, name: "Other" }, attachments: [], createdTimestamp: 7 }, "a", "Glove"), "another bot's message is context, even one that looks like a UI line");
+    ok("context: the bot's UI lines (including failure and limit notes) never seed");
+
+    // The admission window counts Discord messages, not context entries: one
+    // turn appends several, so an entry-count window shrank the visible
+    // history as tools got chattier.
+    const windowStore = new ChannelContext();
+    windowStore.pushUser("Alice", "old question", "w1", 1, []);
+    windowStore.pushUser("Bob", "new question", "w2", 2, []);
+    for (let i = 0; i < 6; i++) windowStore.pushAssistant(`round ${String(i)}`, [], []);
+    windowStore.pushUser("Carol", "trigger", "w3", 3, []);
+    const windowOpts: ContextOptions = {
+      botId: "bot1",
+      botName: "Glove",
+      systemPrompt: "",
+      maxMessages: 2,
+      enableImages: false,
+      imagesMaxBytes: 1024,
+      enableFileContents: false,
+      fileContentsMaxBytes: 1024,
+      maxTokens: 100_000,
+      keepMessages: 10,
+      summarize: async () => "never",
+    };
+    const windowMsgs = await contextToMessages(windowStore, windowOpts);
+    const windowText = windowMsgs.map((m) => String(m.content)).join("\n");
+    assert.ok(windowText.includes("new question"), "the newest two Discord messages are in the window");
+    assert.ok(windowText.includes("trigger"), "the trigger is in the window");
+    assert.ok(windowText.includes("round 5"), "a turn's rounds survive the message window");
+    ok("context: the attachment window counts Discord messages, not context entries");
+
+    // The day marker carries the year: without one the model cannot tell two
+    // Octobrs apart or reason across a year boundary.
+    assert.match(dayMarker(Date.parse("2025-10-08T12:00:00")), /2025/);
+    assert.match(dayMarker(Date.parse("1999-01-01T00:00:00")), /1999/);
+    ok("context: the day marker carries the year");
+  }
+
   // A !clear committed while the startup seed fetch is still in flight wins:
   // its reset() marks the seed as taken, so the late fetch must not undo the
   // clear by re-seeding the channel's last-N messages.
@@ -2323,8 +2436,32 @@ process.exit(0);
   rstore.updateChunk("r2", "reply part two (edited)");
   assert.equal(grouped.content, "reply part one\nreply part two (edited)\nreply part three");
   assert.ok(rstore.removeById("r1"), "any chunk id removes the whole reply");
-  assert.equal(rstore.length, 3);
+  // The delete leaves a tombstone, not a hole: the model's own history keeps a
+  // record that content was withdrawn, and the id no longer resolves (so a
+  // queued trigger for it is skipped).
+  assert.equal(rstore.length, 4);
+  assert.equal(rstore.find("r2"), undefined, "a tombstone carries no ids");
+  assert.equal(rstore.has("r1"), false);
+  const tomb = rstore.snapshot()[1];
+  assert.equal(tomb.tombstone, true);
+  assert.equal(tomb.content, "[message was deleted]");
+  assert.equal(tomb.role, "assistant", "the tombstone keeps the deleted entry's role");
+  // A bulk delete collapses into one note instead of littering the context.
+  const bstore = new ChannelContext();
+  for (let i = 0; i < 5; i++) bstore.pushUser("Alice", `m${String(i)}`, `b${String(i)}`, i, []);
+  bstore.pushUser("Bob", "kept", "bk", 9, []);
+  assert.equal(bstore.removeMany(["b0", "b1", "b2", "b3", "b4"]), 1, "one run, one tombstone");
+  assert.deepEqual(bstore.snapshot().map((e) => e.content), ["[5 messages were deleted]", "kept"]);
+  // A rename relabels every entry the author wrote (ids match, not names).
+  const nstore = new ChannelContext();
+  nstore.pushUser("Old Name", "a", "n1", 1, [], false, "u1");
+  nstore.pushUser("Other", "b", "n2", 2, [], false, "u2");
+  nstore.pushUser("Old Name", "c", "n3", 3, [], false, "u1");
+  assert.equal(nstore.renameAuthor("u1", "New Name"), 2);
+  assert.deepEqual(nstore.snapshot().map((e) => e.name), ["New Name", "Other", "New Name"]);
+  assert.equal(nstore.renameAuthor("u1", "New Name"), 0, "a no-op rename changes nothing");
   ok("compaction store: seeded chunked reply groups into one entry (ids, chunks, edit, delete)");
+  ok("context: deletes leave tombstones (bulk collapses), renames relabel by author id");
 
   // A turn build compacts: the older part becomes a summary message, the
   // newest keep messages stay verbatim, and the summary rides ahead of them.
@@ -2364,7 +2501,7 @@ process.exit(0);
   const cres = await buildChannelContext(noFetch, cstore, "m1", cOpts);
   assert.deepEqual(cres, [
     { role: "system", content: "sys" },
-    { role: "user", content: "Compacted earlier context (summary):\nthey discussed the launch plan" },
+    { role: "user", content: "Compacted earlier context (summary of 6 messages from 16:00–16:00 on Wed 31 Dec 1969):\nthey discussed the launch plan" },
     { role: "user", content: `${dayMarker(1600)}\n${timeLabel(1600)} P7: old message 7` },
     { role: "user", content: `${timeLabel(1700)} P8: old message 8` },
     { role: "user", content: `${timeLabel(9000)} Alice: what was I saying?` },
@@ -2751,7 +2888,7 @@ process.exit(0);
   });
   const iPart = { type: "image_url", image_url: { url: `data:image/png;base64,${imgBytes.toString("base64")}` } };
   assert.deepEqual(ires, [
-    { role: "user", content: `${dayMarker(1)}\n${timeLabel(1)} Alice: old image\n*[attachment "img.png" not sent: older than the image window]*` },
+    { role: "user", content: `${dayMarker(1)}\n${timeLabel(1)} Alice: old image\n*[attachment "img.png" not sent: outside the last 2 messages]*` },
     { role: "user", content: [{ type: "text", text: `${timeLabel(2)} Bob: recent one` }, iPart] },
     { role: "user", content: [{ type: "text", text: `${timeLabel(3)} Carol: recent two` }, iPart] },
   ]);
@@ -2768,7 +2905,7 @@ process.exit(0);
     fileContentsMaxBytes: 1024,
   });
   assert.deepEqual(sres, [
-    { role: "user", content: "Compacted earlier context (summary):\nthe summary" },
+    { role: "user", content: "Compacted earlier context (summary of 1 message from 16:00–16:00 on Wed 31 Dec 1969):\nthe summary" },
     { role: "user", content: `${dayMarker(2)}\n${timeLabel(2)} B: y` },
   ]);
   ok("compaction: image window notes, recent image parts, summary rendered first");
@@ -2799,7 +2936,7 @@ process.exit(0);
   });
   const fileBlock2 = '[attachment "notes.md" (1 KB)]:\n```\n# Notes\nbody\n```';
   assert.deepEqual(ffres, [
-    { role: "user", content: `${dayMarker(1)}\n${timeLabel(1)} Alice: old file\n*[attachment "notes.md" not sent: older than the file window]*` },
+    { role: "user", content: `${dayMarker(1)}\n${timeLabel(1)} Alice: old file\n*[attachment "notes.md" not sent: outside the last 1 message]*` },
     { role: "user", content: `${timeLabel(2)} Bob: recent file\n${fileBlock2}` },
   ]);
   ok("compaction: file window notes, recent files inlined");
@@ -2828,7 +2965,7 @@ process.exit(0);
     {
       role: "user",
       content:
-        `${dayMarker(1)}\n${timeLabel(1)} Alice: old mix\n*[attachment "img.png" not sent: older than the image window]*\n*[attachment "notes.md" not sent: older than the file window]*`,
+        `${dayMarker(1)}\n${timeLabel(1)} Alice: old mix\n*[attachment "img.png" not sent: outside the last 1 message]*\n*[attachment "notes.md" not sent: outside the last 1 message]*`,
     },
     { role: "user", content: [{ type: "text", text: `${timeLabel(2)} Bob: recent mix\n${fileBlock2}` }, bfPart] },
   ]);
@@ -2958,22 +3095,26 @@ process.exit(0);
     turnStore.snapshot().map((e) => [e.role, e.content]),
     [
       ["user", "check the file for me"],
+      ["assistant", "[message was deleted]"],
       ["assistant", ""],
       ["tool", "more contents"],
       ["assistant", "the answer is 42"],
     ],
-    "the calls-only round survived; the deleted round's calls and result are gone with it",
+    "the calls-only round survived; the deleted round's calls and result are gone with it, one tombstone in their place",
   );
+  assert.equal(turnStore.snapshot()[1].tombstone, true, "the tombstone stands where the round was");
   assert.ok(turnStore.removeById("r2"), "any chunk id of the final reply resolves it");
   const afterDelete = turnStore.snapshot();
   assert.deepEqual(
     afterDelete.map((e) => [e.role, e.content]),
     [
       ["user", "check the file for me"],
+      ["assistant", "[message was deleted]"],
       ["assistant", ""],
       ["tool", "more contents"],
+      ["assistant", "[message was deleted]"],
     ],
-    "deleting the final reply drops only the final entry",
+    "deleting the final reply drops only the final entry, leaving its tombstone",
   );
   ok("context: deleting a round's narration drops the whole call/result group");
 
@@ -5004,6 +5145,55 @@ process.exit(0);
   await searchRejected;
   assert.equal(searchSignal?.aborted, true);
   ok("web search: DDG rows normalized, redirect links unwrapped, capped, errors and shutdown cancellation");
+}
+
+// ------------------------------------------------------------ web honesty --
+// A tool result must say what it is: how much of the page it carries, whether
+// it came from cache, and what the server actually sent. A bare "…[truncated]"
+// leaves the model answering as though it had read all of it.
+{
+  assert.equal(capResult("short", 100), "short", "a result under the cap is untouched");
+  const capped = capResult("x".repeat(500), 100);
+  assert.ok(capped.startsWith("x".repeat(100)), "the cap keeps the head");
+  assert.match(capped, /…\[truncated: 100 of 500 characters shown \(80% cut\) — the rest was not read\]$/, capped.slice(-80));
+  ok("tool results: the cap marker states how much was cut");
+
+  const page = `<html><head><title>The Report</title></head><body><article><p>${"word ".repeat(400)}</p></article></body></html>`;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(page);
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const honest = new WebTools({
+      timeoutMs: 2000, fetchMaxBytes: 100_000, maxRedirects: 1, cacheTtlMs: 60_000, cacheMaxEntries: 4,
+      searchMaxResults: 5, maxResultChars: 100_000, allowPrivate: true,
+      resolver: async () => ["127.0.0.1"],
+    });
+    const first = await honest.fetchUrl(`http://127.0.0.1:${String(port)}/report`);
+    assert.match(first.split("\n")[0], /^Fetched http:\/\/127\.0\.0\.1:\d+\/report$/, first.split("\n")[0]);
+    assert.equal(first.split("\n")[1], "Title: The Report");
+    assert.equal(first.split("\n")[2], "http | HTTP 200 | type: text/html | truncated: no | fetched now", "the facts line says what the server sent");
+    assert.doesNotMatch(first, /cached/, "a live fetch is not described as cached");
+    const second = await honest.fetchUrl(`http://127.0.0.1:${String(port)}/report`);
+    assert.match(second, /cached \d+s ago \(the page may have changed since\)/, "a cache hit says how old it is");
+    ok("web_fetch: the result reports status, content type and cache age");
+
+    // The transport cap and the output cap are different cuts, and only the
+    // output one is about what the model can see.
+    const tight = new WebTools({
+      timeoutMs: 2000, fetchMaxBytes: 100_000, maxRedirects: 1, cacheTtlMs: 0, cacheMaxEntries: 4,
+      searchMaxResults: 5, maxResultChars: 200, allowPrivate: true,
+      resolver: async () => ["127.0.0.1"],
+    });
+    const cut = await tight.fetchUrl(`http://127.0.0.1:${String(port)}/report`);
+    assert.match(cut, /truncated: no/, "the download was not cut");
+    assert.match(cut, /…\[truncated: 200 of \d+ characters shown \(\d+% cut\) — the rest was not read\]$/, "the output cap says so instead");
+    ok("web_fetch: an extraction cut is marked even when the download was complete");
+  } finally {
+    server.close();
+  }
 }
 
 // ------------------------------------------------------------ file tools --
@@ -7544,9 +7734,24 @@ process.exit(0);
   const failed = new ChannelContext();
   failed.pushUser("Alice", "file", "3", 3, [attachment]);
   const failure = await contextToMessages(failed, { ...opts, fileFetch: unavailable });
-  assert.deepEqual(await contextToMessages(failed, opts), failure, "a transient download result does not silently rewrite prior context");
-  failed.updateContent("3", "retry this file");
-  assert.match(String((await contextToMessages(failed, opts))[1].content), /file contents/, "an explicit message edit allows another render");
+  assert.match(String(failure[1].content), /not sent: download failed — retrying next turn/, "a transient failure says it will be retried");
+  // The result is left unfrozen: the next turn downloads again, so a CDN blip
+  // costs one turn instead of the entry's whole life.
+  assert.equal(failed.find("3")?.attachmentPrompt, undefined, "a transient failure leaves the result unfrozen");
+  const recovered = await contextToMessages(failed, opts);
+  assert.match(String(recovered[1].content), /file contents/, "the retry delivers the attachment on the next turn");
+  assert.notEqual(recovered[1].content, failure[1].content, "the recovered render replaces the failure note");
+  ok("prompt prefix: a transient attachment failure retries instead of freezing");
+
+  // A permanent verdict does freeze, and states its true reason: a 404 URL
+  // will not heal, and re-fetching it every turn would be pure waste.
+  const gone = new ChannelContext();
+  gone.pushUser("Alice", "file", "5", 5, [attachment]);
+  const notFound = await contextToMessages(gone, { ...opts, fileFetch: async () => new Response("gone", { status: 404 }) });
+  assert.match(String(notFound[1].content), /not sent: download failed \(HTTP 404\)\]/, "a permanent failure states its reason and promises nothing");
+  assert.ok(gone.find("5")?.attachmentPrompt, "a permanent verdict freezes");
+  assert.deepEqual(await contextToMessages(gone, opts), notFound, "a frozen verdict does not rewrite prior context");
+  ok("prompt prefix: a permanent attachment failure freezes with its true reason");
   const race = new ChannelContext();
   race.pushUser("Alice", "file", "4", 4, [attachment]);
   await contextToMessages(race, { ...opts, fileFetch: async () => {
@@ -7596,7 +7801,10 @@ process.exit(0);
   assert.deepEqual(await contextToMessages(restored, opts), expected, "Discord settle echoes and restart cannot replace raw model text");
   syncMessageUpdate(restored, { id: "round", content: "edited <@bot>", attachments: [] }, "bot", "Bot");
   assert.equal(restored.find("round")!.modelContent, undefined);
-  assert.equal((await contextToMessages(restored, opts))[2].content, "edited @Bot");
+  // A real edit is marked: the model must be able to tell the text it is
+  // reading is not the text an earlier turn reasoned about.
+  const edited = (await contextToMessages(restored, opts))[2].content as string;
+  assert.ok(edited.startsWith("edited @Bot\n[edited "), `the edit is marked: ${JSON.stringify(edited)}`);
   const chunked = restored.pushAssistant("displayed", ["a", "b"], ["first", "second"], { modelContent: "original raw answer" });
   syncMessageUpdate(restored, { id: "b", content: "second", attachments: [] }, "bot", "Bot");
   assert.equal(chunked.modelContent, "original raw answer");
@@ -8321,7 +8529,7 @@ process.exit(0);
   assert.equal(parts.filter((p) => p.type === "image_url").length, 2);
   assert.equal(downloads, 3);
   // Reactions carry no message reference — no id (raw or hashed) in the prompt.
-  assert(JSON.stringify(rendered[1]).includes("[reactions: thumbs up 👍 ×3]"));
+  assert(JSON.stringify(rendered[1]).includes("[reaction counts (not who reacted): thumbs up 👍 ×3]"));
   assert(!JSON.stringify(rendered[1]).includes("on message"));
   assert.equal(context.find("1")?.content, "an old message");
   const restored = ChannelContext.restore(context.serialize());
@@ -8965,7 +9173,8 @@ process.exit(0);
   assert.equal(readResults[0].content, "note text for mock://alpha");
   assert.equal(readResults[1].content, "Error: JSON-RPC error -32004: unknown resource mock://nope");
   const longRes = await executeToolCalls(resRegistry, [{ id: "r3", name: "mcp_resource_read", arguments: '{"uri":"mock://long"}' }]);
-  assert.ok(longRes[0].content.endsWith("…[truncated]"), "resource reads are capped like tool results");
+  assert.ok(longRes[0].content.includes("…[truncated: "), "resource reads are capped like tool results");
+  assert.match(longRes[0].content, /characters shown \(\d+% cut\) — the rest was not read\]$/, "the cap says how much was cut");
   resClient!.abort();
   const soloRegistry = new ToolRegistry();
   const soloClient = await connectMcpServer(

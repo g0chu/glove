@@ -10,6 +10,7 @@
  * toward read-only or workspace-local commands.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { capResult } from "./cap.js";
 import type { ToolSpec } from "../llm/client.js";
 import { ToolRegistry, argInt, argString } from "./executor.js";
 import { ToolError } from "./web/ssrf.js";
@@ -111,9 +112,7 @@ export class ShellTools {
 
   /** Hard-cap one tool result before it is handed to the model. */
   private cap(text: string): string {
-    return text.length > this.opts.maxResultChars
-      ? `${text.slice(0, this.opts.maxResultChars)}\n…[truncated]`
-      : text;
+    return capResult(text, this.opts.maxResultChars);
   }
 
   /** Run one command in the workspace; returns the formatted result for the model. */

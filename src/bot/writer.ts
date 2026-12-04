@@ -1,6 +1,7 @@
 import type { GuildTextBasedChannel, Message } from "discord.js";
 import { errMsg, log, truncate } from "../log.js";
 import { ACTIVITY_CONTENT_MAX, sanitizeForDiscord } from "./format.js";
+import { EMPTY_REPLY_NOTE, generationFailedNote } from "./ui-lines.js";
 
 /** Discord hard message limit. */
 export const DISCORD_MAX_MESSAGE_CHARS = 2000;
@@ -647,7 +648,7 @@ export class ResponseWriter {
       if (!text) {
         // No reply content: a short note (the caller still records it, so
         // the history shows the turn ended without a reply).
-        const note = "*(the model returned no response)*";
+        const note = EMPTY_REPLY_NOTE;
         if (this.activityFresh()) {
           this.blocks.push(note);
           this.collapseBlocks();
@@ -689,7 +690,7 @@ export class ResponseWriter {
       this.thinkingSettled = true;
       await this.settleThinkingLine(this.thinkingDoneLine());
     }
-    const note = `⚠️ *generation failed:* ${truncate(errMsg(err), 400)}`;
+    const note = generationFailedNote(truncate(errMsg(err), 400));
     const partial = sanitizeForDiscord(this.buffer.trim());
     try {
       if (partial.length === 0 && this.textMode === "none") {

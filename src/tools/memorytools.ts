@@ -1,4 +1,5 @@
 import { mkdir, open, rename, unlink } from "node:fs/promises";
+import { capResult } from "./cap.js";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ToolSpec } from "../llm/client.js";
@@ -99,7 +100,7 @@ export class MemoryTools {
       default:
         result = JSON.stringify([...notes.keys()]);
     }
-    return result.length > this.maxResultChars ? `${result.slice(0, this.maxResultChars)}\n…[truncated]` : result;
+    return capResult(result, this.maxResultChars);
   }
 }
 

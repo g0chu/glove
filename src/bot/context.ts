@@ -25,6 +25,11 @@ import {
   type ImageFetch,
   type MessageAttachmentLike,
 } from "./images.js";
+import { isBotUiLine } from "./ui-lines.js";
+import { mentionMaps, nonTextExtras, withExtras, type MentionSource, type NonTextPayload } from "./payload.js";
+
+export { mentionMaps, nonTextExtras, withExtras, type MentionSource, type NonTextPayload } from "./payload.js";
+
 import { replaceMentionText } from "./router.js";
 import type { AttachmentStore } from "./attachment-store.js";
 
@@ -39,6 +44,19 @@ export interface MessageLike extends ReactionMessage {
   author: { id: string; bot: boolean; name: string };
   /** Mentioned user IDs mapped to the name shown in this guild. */
   mentionNames?: ReadonlyMap<string, string>;
+  /**
+   * Raw mention tokens (`<@&role>`, `<#channel>`) mapped to their rendered
+   * form. User mentions go through `mentionNames`; these carry the rest, which
+   * would otherwise reach the model as opaque snowflakes it cannot resolve.
+   */
+  mentionTokens?: ReadonlyMap<string, string>;
+  /**
+   * Rendered notes for the payload Discord carries outside `content` (embeds,
+   * stickers, polls, reply references). Without them such messages contribute
+   * nothing at all, and the model sees an unexplained hole where a human saw a
+   * card, a sticker or a quote.
+   */
+  extras?: readonly string[];
   /** A Collection (discord.js) or a plain array — both expose `.values()`. */
   attachments: { values(): Iterable<MessageAttachmentLike> };
   /** The Discord createdTimestamp (the startup seed merges by it). */
@@ -51,14 +69,14 @@ export interface MessageLike extends ReactionMessage {
  * have no member, so their webhook name is used.
  */
 export function toMessageLike(m: Message): MessageLike {
+  const { names, tokens } = mentionMaps(m);
   return {
     id: m.id,
     content: m.content,
     author: { id: m.author.id, bot: m.author.bot, name: m.member?.displayName ?? m.author.username },
-    mentionNames: new Map([...(m.mentions?.users.values() ?? [])].map((user) => [
-      user.id,
-      m.mentions?.members?.get(user.id)?.displayName ?? user.username,
-    ])),
+    mentionNames: names,
+    mentionTokens: tokens,
+    extras: nonTextExtras(m),
     attachments: m.attachments,
     reactions: m.reactions,
     createdTimestamp: m.createdTimestamp,
@@ -106,24 +124,13 @@ export interface ContextOptions {
   summarize: (messages: ChatMessage[]) => Promise<string>;
 }
 
-/**
- * The bot's own UI lines — the turn's activity message (one per turn,
- * edited in place: the thinking terminal lines and the tool-call lines
- * interleaved in the order they happened, so its first line is "🤔 *…*",
- * "🔎 *…*", "📁 *…*", "🐚 *…*", "📚 *…*", "🗃 *…*" or "🔧 *…*", or the
- * "🔧 *… N earlier activity lines …*" header once the oldest lines are
- * dropped), the clear confirmation ("🧹 *…") and the chime NO line ("🔕
- * *chime: no …", see formatChimeNo in bot/chime.ts) — are posted for
- * humans, not part of the conversation: they never enter the model
- * context, and the seed must not re-introduce them after a restart. Every
- * icon a UI line can start with must be listed here — a missed icon lets
- * that line into the context. (The tool-round narrations are NOT UI lines:
- * they are the bot's own reply text, tracked live as the round entries of
- * the turn's record — the model's history keeps the whole turn — and a
- * persisted context is never re-seeded, so the seed only sees them on a
- * first-run channel, where they are the model's own complete words.)
- */
-const BOT_UI_RE = /^(?:🤔|🔎|📁|🐚|🔧|📚|🗃|🧹|🔕) \*/;
+// The bot's own UI lines (activity message, clear confirmation, chime NO
+// line and the plain-text no-response / round-limit / generation-failed
+// notes) are listed in bot/ui-lines.ts — see isBotUiLine there. They never
+// enter the model context, and the seed must not re-introduce them after a
+// restart (a lost or corrupt CHATS_FILE re-seeds the channel, where an error
+// note read back as an assistant turn would be the bot's own failure reported
+// as part of the conversation).
 
 /** Record current Discord labels so prompts and chats.json can identify this history. */
 export function refreshChannelIdentity(context: ChannelContext, channel: GuildTextBasedChannel): void {
@@ -327,7 +334,7 @@ export async function buildChannelContext(
  */
 export function syncMessageUpdate(
   context: ChannelContext,
-  message: { id: string; content: string; attachments: { values(): Iterable<MessageAttachmentLike> }; mentions?: { users: { values(): Iterable<{ id: string; username: string }> }; members: { get(id: string): { displayName: string } | undefined } | null } } & ReactionMessage,
+  message: { id: string; content: string; attachments: { values(): Iterable<MessageAttachmentLike> }; mentions?: MentionSource } & NonTextPayload & ReactionMessage,
   botId: string,
   botName: string,
 ): boolean {
@@ -336,10 +343,8 @@ export function syncMessageUpdate(
   const epoch = context.getMeasurementEpoch();
   if (message.reactions) context.updateReactions(message.id, snapshotReactions(message));
   if (entry.ids.length === 1) {
-    const mentionNames = message.mentions
-      ? new Map([...message.mentions.users.values()].map((user) => [user.id, message.mentions!.members?.get(user.id)?.displayName ?? user.username]))
-      : undefined;
-    const newContent = replaceMentionText(message.content, botId, botName, mentionNames);
+    const { names, tokens } = mentionMaps(message);
+    const newContent = withExtras(replaceMentionText(message.content, botId, botName, names, tokens), nonTextExtras(message));
     const echoed = entry.chunks?.length === 1 && entry.chunks[0] === message.content;
     if (!echoed && newContent !== entry.content) context.updateContent(message.id, newContent);
     context.updateAttachments(
@@ -422,13 +427,14 @@ async function seedMessages(channel: GuildTextBasedChannel, limit: number): Prom
 
 /** A fetched message as a seed entry (our UI lines — tool activity, thinking — are never context). */
 export function toSeedEntry(m: MessageLike, botId: string, botName: string): SeedEntry | null {
-  if (m.author.id === botId && BOT_UI_RE.test(m.content)) return null;
+  if (m.author.id === botId && isBotUiLine(m.content)) return null;
   const entry: SeedEntry = {
     id: m.id,
     ts: m.createdTimestamp,
     role: m.author.id === botId ? "assistant" : "user",
-    content: replaceMentionText(m.content, botId, botName, m.mentionNames),
+    content: withExtras(replaceMentionText(m.content, botId, botName, m.mentionNames, m.mentionTokens), m.extras),
     attachments: [...m.attachments.values()],
+    authorId: m.author.id,
   };
   const reactions = snapshotReactions(m);
   if (reactions.length > 0) entry.reactions = { [m.id]: reactions };
@@ -464,13 +470,42 @@ export function timeLabel(ts: number): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-/** One-line local date marker, "— Wed 8 Oct —". */
+/** A readable local date, "Wed 8 Oct 2025" (the day marker without its dashes). */
+function dateLabel(ts: number): string {
+  return dayMarker(ts).replaceAll("—", "").trim();
+}
+
+/**
+ * The time span a compaction summary covers: "14:02–15:31 on Wed 8 Oct 2025"
+ * within one day, both dates named when the fold crosses midnight.
+ */
+function summarySpan(fromTs: number, toTs: number): string {
+  if (dateLabel(fromTs) === dateLabel(toTs)) return `${timeLabel(fromTs)}–${timeLabel(toTs)} on ${dateLabel(fromTs)}`;
+  return `${timeLabel(fromTs)} ${dateLabel(fromTs)} to ${timeLabel(toTs)} ${dateLabel(toTs)}`;
+}
+
+/**
+ * One-line local date marker, "— Wed 8 Oct 2025 —". The year is part of it:
+ * without one the model cannot tell two Octobrs apart, cannot reason about
+ * "last week" across a year boundary, and cannot tell a live conversation from
+ * a restored one.
+ */
 export function dayMarker(ts: number): string {
   const d = new Date(ts);
-  return `— ${DAY_NAMES[d.getDay()]} ${d.getDate()} ${MONTH_NAMES[d.getMonth()]} —`;
+  return `— ${DAY_NAMES[d.getDay()]} ${d.getDate()} ${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()} —`;
 }
 
 /** Local calendar date as a comparable number (for change detection). */
+/**
+ * The note left for an attachment outside the admission window. It names the
+ * real rule (the newest N Discord *messages*), because a note that stated a
+ * different one would tell the model recent attachments should have been
+ * included.
+ */
+function outsideWindowNote(name: string, maxMessages: number): string {
+  return `*[attachment "${name}" not sent: outside the last ${String(maxMessages)} ${maxMessages === 1 ? "message" : "messages"}]*`;
+}
+
 function dayKey(ts: number): number {
   const d = new Date(ts);
   return d.getFullYear() * 10000 + d.getMonth() * 100 + d.getDate();
@@ -488,7 +523,8 @@ function dayKey(ts: number): number {
  * one-line day marker on each local date change (timestamps come from the
  * immutable Discord createdTimestamp, so renderings stay stable); assistant
  * entries are unlabeled — the role is the identity. On first render,
- * attachments of the newest `maxMessages` entries are admitted as image
+ * attachments of the newest `maxMessages` Discord messages (user entries —
+ * not context entries, which a tool round multiplies) are admitted as image
  * parts / fenced text; older attachments get skip notes. The suffix is
  * persisted unchanged on later turns, until metadata/settings or an explicit
  * message edit invalidate it. Entries that carry no text,
@@ -507,16 +543,36 @@ export async function contextToMessages(
   if (channel) out.push(systemInstructionMessage("channel-identity", channelIdentityPrompt(channel)));
   const summary = context.getSummary();
   if (summary && summary.trim().length > 0) {
+    // Say what period the summary covers. Without it the model has no idea
+    // what stretch of the conversation it describes, so it cannot tell a quiet
+    // period from a gap it knows nothing about — and cannot place the verbatim
+    // entries that follow it in time.
+    const coverage = context.getSummaryCoverage();
+    const label = coverage === null
+      ? "Compacted earlier context (summary):"
+      : `Compacted earlier context (summary of ${String(coverage.entries)} ${coverage.entries === 1 ? "message" : "messages"} from ${summarySpan(coverage.fromTs, coverage.toTs)}):`;
     out.push({
       role: "user",
-      content: `Compacted earlier context (summary):\n${summary.trim()}`,
+      content: `${label}\n${summary.trim()}`,
     });
   }
   const entries = context.snapshot();
-  const imageWindowStart = entries.length - opts.maxMessages;
+  // The admission window counts Discord messages (user entries), not context
+  // entries: one turn appends several entries (rounds, tool results, chime
+  // exchanges), so an entry-count window would shrink the visible history as
+  // tools get chattier — and the note it writes would tell the model the
+  // wrong rule.
+  let userCount = 0;
+  for (const entry of entries) if (entry.role === "user") userCount++;
+  const messageWindowStart = userCount - opts.maxMessages;
+  let seenMessages = 0;
   let lastUserDay: number | null = null;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i];
+    if (e.role === "user") seenMessages++;
+    // The bot's own rounds and tool results carry no attachments, so the
+    // window never applies to them.
+    const inWindow = e.role !== "user" || seenMessages - 1 >= messageWindowStart;
     if (e.role === "tool") {
       // Tool results travel with the request as plain tool messages (they
       // answer the calls of the preceding assistant entry — the endpoint
@@ -530,8 +586,12 @@ export async function contextToMessages(
     const images: AttachmentImage[] = cached?.images.map((url) => ({ url })) ?? [];
     const files: string[] = [];
     const notes: string[] = [];
+    // A transient download failure must not freeze: the note promises a retry,
+    // so the rendered result is left unfrozen and the next turn downloads
+    // again. Only a permanent verdict (a 404, a size or type limit) sticks.
+    let retryable = false;
     if (!cached && attachments.length > 0 && opts.enableImages) {
-      if (i >= imageWindowStart) {
+      if (inWindow) {
         const res = await fetchMessageImages(attachments, opts.imagesMaxBytes, {
           fetchImpl: opts.imageFetch,
           storage: opts.attachmentStore,
@@ -541,34 +601,36 @@ export async function contextToMessages(
         });
         images.push(...res.images);
         notes.push(...res.notes);
+        retryable ||= res.retryable;
       } else {
         // Outside the image window: a note instead of re-downloading every turn.
         for (const att of attachments) {
           if (isImageAttachment(att)) {
-            notes.push(`*[attachment "${att.name}" not sent: older than the image window]*`);
+            notes.push(outsideWindowNote(att.name, opts.maxMessages));
           }
         }
       }
     }
     if (!cached && attachments.length > 0 && opts.enableFileContents) {
-      if (i >= imageWindowStart) {
+      if (inWindow) {
         const res = await fetchMessageFiles(attachments, opts.fileContentsMaxBytes, {
           fetchImpl: opts.fileFetch,
           storage: opts.attachmentStore,
         });
         files.push(...res.files.map((f) => f.text));
         notes.push(...res.notes);
+        retryable ||= res.retryable;
       } else {
         // Outside the file window: a note instead of re-downloading every turn.
         for (const att of attachments) {
           if (!isImageAttachment(att)) {
-            notes.push(`*[attachment "${att.name}" not sent: older than the file window]*`);
+            notes.push(outsideWindowNote(att.name, opts.maxMessages));
           }
         }
       }
     }
     const attachmentText = cached?.text ?? [...files, ...notes].join("\n");
-    if (!cached && (attachments.length > 0 || e.attachmentPrompt)) {
+    if (!cached && !retryable && (attachments.length > 0 || e.attachmentPrompt)) {
       context.setAttachmentPrompt(e, attachments, { key, text: attachmentText, images: images.map((img) => img.url) });
     }
     const content = e.modelContent ?? e.content;
@@ -613,8 +675,15 @@ export async function contextToMessages(
         }
       }
     }
-    if (reactionSummaries.length > 0) reactionLines.unshift(`[reactions: ${reactionSummaries.join(", ")}]`);
-    const body = [text, attachmentText, ...reactionLines].filter((s) => s.length > 0).join("\n");
+    // The aggregate counts only: Discord's reaction cache carries no reactors,
+    // so naming "who reacted" would be invention. Saying so keeps the model
+    // from filling the gap in.
+    if (reactionSummaries.length > 0) reactionLines.unshift(`[reaction counts (not who reacted): ${reactionSummaries.join(", ")}]`);
+    // An edited entry says so: the text the model is reading is not the text
+    // an earlier turn saw, and a silent in-place rewrite would change facts
+    // the model already reasoned about.
+    const editedLine = e.editedAt === undefined ? null : `[edited ${timeLabel(e.editedAt)}]`;
+    const body = [text, editedLine, attachmentText, ...reactionLines].filter((s) => s !== null && s.length > 0).join("\n");
     // An assistant entry that requested tools carries them even when it has
     // no text (the model answered with calls only) — the history must not
     // lose the call/result pairing.

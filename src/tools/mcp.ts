@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { capResult } from "./cap.js";
 import { errMsg, log, truncate } from "../log.js";
 import type { McpServerConfig } from "../config.js";
 import type { ToolSpec } from "../llm/client.js";
@@ -304,7 +305,7 @@ class McpConnection {
       }
     }
     const text = parts.length > 0 ? parts.join("\n") : "no content";
-    return text.length > maxResultChars ? `${text.slice(0, maxResultChars)}\n…[truncated]` : text;
+    return capResult(text, maxResultChars);
   }
 
   /** One tools/call, formatted into the text the model sees. */
@@ -666,5 +667,5 @@ function formatCallResult(result: unknown, maxResultChars: number): string {
   }
   if (text.length === 0) text = "no content";
   if (r.isError === true) text = `Error: ${text}`;
-  return text.length > maxResultChars ? `${text.slice(0, maxResultChars)}\n…[truncated]` : text;
+  return capResult(text, maxResultChars);
 }

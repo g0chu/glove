@@ -53,8 +53,28 @@ export interface ContextEntry {
   chunks?: string[];
   /** The author's display name (user entries) or the tool name (tool entries). */
   name?: string;
+  /**
+   * The author's Discord user id (user entries). Display names change (a
+   * nickname or a global username rename); the id does not, so a rename can
+   * find every entry this author ever wrote and relabel it.
+   */
+  authorId?: string;
   /** True when the author is another bot (labeled "(bot)" in the context). */
   bot?: boolean;
+  /**
+   * When the stored text was last replaced by an edit of the backing
+   * Discord message. Rendered as a marker so the model can tell the text it
+   * is reading is not the text an earlier turn saw — an in-place rewrite with
+   * no marker would silently change facts the model already reasoned about.
+   */
+  editedAt?: number;
+  /**
+   * True for a tombstone: the backing Discord message was deleted, so the
+   * entry stands in its place ("[message was deleted]"). A context that
+   * simply lacked the message would make the model's earlier replies quoting
+   * it incoherent, and it could not tell that content was withdrawn.
+   */
+  tombstone?: boolean;
   /** Provenance of a user entry converted from a system instruction (retained chime exchanges). */
   metadata?: MessageMetadata;
   /** Attachment metadata; admitted attachments retain their first rendering until removed or edited. */
@@ -107,6 +127,13 @@ export interface SerializedChannelContext {
   channel?: ChannelIdentity;
   seeded: boolean;
   summary: string | null;
+  /**
+   * What the summary covers: the timestamps of the first and last folded
+   * entry and how many entries were folded. Without it the model reads the
+   * summary with no idea what period it describes, so it cannot tell a quiet
+   * stretch from a gap it knows nothing about.
+   */
+  summaryCoverage?: { fromTs: number; toTs: number; entries: number } | null;
   measuredTokens: number | null;
   /** The time of the latest !clear (or null): the restart catch-up fetch never re-imports messages older than it (a clear is a fresh chat, and a restart must not resurrect what was cleared). */
   clearedAt: number | null;
@@ -126,6 +153,8 @@ export interface SeedEntry {
   reactions?: Record<string, ReactionSnapshot[]>;
   /** Frozen reaction images keyed by emoji identity and image settings. */
   reactionImages?: Record<string, string | null>;
+  /** The author's Discord user id (user entries), so a later rename can find them. */
+  authorId?: string;
 }
 
 /**
@@ -149,6 +178,13 @@ export function estimateTokens(text: string): number {
 /** Fixed cost assumed per image part in the estimate (vision tokens vary a lot by endpoint). */
 const IMAGE_TOKEN_ESTIMATE = 1000;
 
+/**
+ * How many delete tombstones a context keeps. A channel where messages are
+ * routinely deleted would otherwise accumulate markers that say less and less
+ * about the conversation than the conversation itself.
+ */
+export const TOMBSTONE_MAX = 12;
+
 /** A compaction summary is capped so a rambling model cannot bloat the context. */
 export const COMPACTION_SUMMARY_MAX_CHARS = 4000;
 
@@ -169,6 +205,7 @@ export type CompactionResult = { ok: true } | { ok: false; reason: "nothing-to-f
 export class ChannelContext {
   private channel: ChannelIdentity | undefined;
   private summary: string | null = null;
+  private summaryCoverage: { fromTs: number; toTs: number; entries: number } | null = null;
   private revision = 0;
   private batching = false;
   private readonly entries: ContextEntry[] = [];
@@ -234,9 +271,11 @@ export class ChannelContext {
     ts: number,
     attachments: MessageAttachmentLike[],
     bot = false,
+    authorId?: string,
   ): ContextEntry {
     const entry: ContextEntry = { role: "user", content, ids: [id], name, ts, attachments: [...attachments] };
     if (bot) entry.bot = true;
+    if (authorId !== undefined) entry.authorId = authorId;
     this.entries.push(entry);
     this.growMeasuredByAppendedEntries();
     this.changed();
@@ -259,7 +298,12 @@ export class ChannelContext {
     if (chunks) entry.chunks = [...chunks];
     if (extra?.reasoning) entry.reasoning = extra.reasoning;
     if (extra?.toolCalls) entry.toolCalls = [...extra.toolCalls];
-    if (extra?.modelContent !== undefined) entry.modelContent = extra.modelContent;
+    // An empty `modelContent` is not stored: rendering prefers it over the
+    // delivery text, so storing "" would drop the entry entirely (a turn
+    // whose answer was empty posts a note the channel keeps — the model's
+    // own history must keep it too, or it cannot learn that its previous
+    // attempt produced nothing).
+    if (extra?.modelContent !== undefined && extra.modelContent.length > 0) entry.modelContent = extra.modelContent;
     this.entries.push(entry);
     this.growMeasuredByAppendedEntries();
     this.changed();
@@ -359,11 +403,16 @@ export class ChannelContext {
     return id;
   }
 
-  /** Replace an entry's stored content (position in the context is kept). */
+  /**
+   * Replace an entry's stored content (position in the context is kept) and
+   * mark the entry as edited, so the model can tell the text it is reading is
+   * not the text an earlier turn saw.
+   */
   updateContent(messageId: string, content: string): void {
     const entry = this.find(messageId);
     if (entry) {
       entry.content = content;
+      entry.editedAt = Date.now();
       delete entry.modelContent;
       delete entry.attachmentPrompt;
       if (entry.chunks?.length === 1) entry.chunks[0] = content;
@@ -414,24 +463,109 @@ export class ChannelContext {
     if (i === -1) return;
     entry.chunks[i] = chunkContent;
     entry.content = entry.chunks.join("\n");
+    entry.editedAt = Date.now();
     delete entry.modelContent;
     this.invalidateMeasurement();
     this.changed();
   }
 
   /**
-   * Drop the whole entry that contains the given Discord message id. When
-   * the entry carries tool calls, its tool results are dropped with it — a
-   * history with unanswered calls (or orphaned results) would be an invalid
-   * conversation for the endpoint.
+   * Drop the entry that contains the given Discord message id and leave a
+   * tombstone in its place, so the model can see that content was withdrawn:
+   * a history that simply lacked the message would make the model's earlier
+   * replies quoting it incoherent, and it could not tell that something had
+   * been deleted. Returns false when no entry carries the id (already gone, or
+   * already a tombstone — its ids are empty).
    */
   removeById(messageId: string): boolean {
-    const i = this.entries.findIndex((e) => e.ids.includes(messageId));
-    if (i === -1) return false;
-    this.entries.splice(i, this.entryGroupSize(i));
+    return this.removeMany([messageId]) > 0;
+  }
+
+  /**
+   * Drop the entries carrying these Discord message ids, leaving one
+   * tombstone per contiguous run of removed entries (a bulk delete collapses
+   * into a single note instead of littering the context). Tool-call groups
+   * are never split, and the tombstone count is capped so a long-lived channel
+   * cannot fill with them. Returns how many tombstones were left (one per
+   * contiguous run), so a caller can tell whether anything was removed.
+   */
+  removeMany(messageIds: string[]): number {
+    if (messageIds.length === 0) return 0;
+    const wanted = new Set(messageIds);
+    const matches = (e: ContextEntry): boolean => e.ids.some((id) => wanted.has(id));
+    const runs: Array<[number, number]> = []; // [start index, size]
+    for (let i = 0; i < this.entries.length; i++) {
+      if (!matches(this.entries[i])) continue;
+      let end = i;
+      while (end + 1 < this.entries.length && matches(this.entries[end + 1])) end++;
+      // Never leave a tool-call group split: the results answering the last
+      // removed entry's calls go with it.
+      const size = Math.max(end - i + 1, this.entryGroupSize(i));
+      runs.push([i, size]);
+      i += size - 1;
+    }
+    if (runs.length === 0) return 0;
+    // Splice from the back so the earlier runs' indices stay valid.
+    for (const [start, size] of [...runs].reverse()) {
+      const first = this.entries[start];
+      // Count the messages the run actually carried, not its entries: a
+      // tool-call group is several entries but one message, and a chunked reply
+      // is one message over several ids — "2 messages were deleted" over a
+      // round plus its result would misreport what happened.
+      let messages = 0;
+      for (let s = start; s < start + size; s++) if (this.entries[s].role !== "tool") messages++;
+      const tombstone: ContextEntry = {
+        role: first.role === "assistant" ? "assistant" : "user",
+        content: messages > 1 ? `[${String(messages)} messages were deleted]` : "[message was deleted]",
+        ids: [],
+        ts: first.ts,
+        attachments: [],
+        tombstone: true,
+      };
+      if (first.name !== undefined) tombstone.name = first.name;
+      if (first.bot !== undefined) tombstone.bot = first.bot;
+      if (first.authorId !== undefined) tombstone.authorId = first.authorId;
+      this.entries.splice(start, size, tombstone);
+    }
+    this.trimTombstones();
     this.invalidateMeasurement();
     this.changed();
-    return true;
+    return runs.length;
+  }
+
+  /**
+   * Keep only the newest tombstones: a channel where messages are routinely
+   * deleted would otherwise accumulate markers that say less and less about
+   * the conversation than the conversation itself.
+   */
+  private trimTombstones(): void {
+    let count = 0;
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      if (!this.entries[i].tombstone) continue;
+      count++;
+      if (count > TOMBSTONE_MAX) this.entries.splice(i, 1);
+    }
+  }
+
+  /**
+   * Relabel one author's entries after a Discord rename (a guild nickname or
+   * a global username change). Names are labels; the id is what matches, so a
+   * rename can never relabel the wrong person. Returns how many entries
+   * changed. Already-captured entries would otherwise keep the old name for
+   * the rest of the channel's life, attributing one person to two names.
+   */
+  renameAuthor(authorId: string, name: string): number {
+    let changed = 0;
+    for (const entry of this.entries) {
+      if (entry.authorId !== authorId || entry.name === name) continue;
+      entry.name = name;
+      changed++;
+    }
+    if (changed > 0) {
+      this.invalidateMeasurement();
+      this.changed();
+    }
+    return changed;
   }
 
   /**
@@ -493,6 +627,7 @@ export class ChannelContext {
 
   clear(): void {
     this.summary = null;
+    this.summaryCoverage = null;
     this.entries.length = 0;
     this.seeded = false;
     this.invalidateMeasurement();
@@ -507,6 +642,7 @@ export class ChannelContext {
    */
   reset(): void {
     this.summary = null;
+    this.summaryCoverage = null;
     this.entries.length = 0;
     this.seeded = true;
     this.invalidateMeasurement();
@@ -537,6 +673,14 @@ export class ChannelContext {
     return this.entries.length;
   }
 
+  /**
+   * What the running summary covers (the folded entries' time span and
+   * count), or null when there is no summary or none was recorded.
+   */
+  getSummaryCoverage(): { fromTs: number; toTs: number; entries: number } | null {
+    return this.summaryCoverage;
+  }
+
   getSummary(): string | null {
     return this.summary;
   }
@@ -552,6 +696,7 @@ export class ChannelContext {
       ...(this.channel ? { channel: { ...this.channel } } : {}),
       seeded: this.seeded,
       summary: this.summary,
+      summaryCoverage: this.summaryCoverage,
       measuredTokens: this.measuredTokens,
       clearedAt: this.clearedAt,
       entries: this.entries.map((e) => ({ ...e, ids: [...e.ids], chunks: e.chunks ? [...e.chunks] : undefined, attachments: [...e.attachments], toolCalls: e.toolCalls ? [...e.toolCalls] : undefined, attachmentPrompt: e.attachmentPrompt ? { ...e.attachmentPrompt, images: [...e.attachmentPrompt.images] } : undefined })),
@@ -570,6 +715,11 @@ export class ChannelContext {
         (channel.guildName === null || typeof channel.guildName === "string")) ctx.channel = { ...channel };
     ctx.seeded = data.seeded === true;
     ctx.summary = typeof data.summary === "string" && data.summary.length > 0 ? data.summary : null;
+    const coverage = data.summaryCoverage;
+    if (ctx.summary !== null && coverage !== undefined && coverage !== null &&
+        typeof coverage.fromTs === "number" && typeof coverage.toTs === "number" && typeof coverage.entries === "number") {
+      ctx.summaryCoverage = { fromTs: coverage.fromTs, toTs: coverage.toTs, entries: coverage.entries };
+    }
     ctx.measuredTokens = typeof data.measuredTokens === "number" && data.measuredTokens > 0 ? data.measuredTokens : null;
     ctx.clearedAt = typeof data.clearedAt === "number" && data.clearedAt > 0 ? data.clearedAt : null;
     if (Array.isArray(data.entries)) {
@@ -606,6 +756,7 @@ export class ChannelContext {
       if (s.reactions !== undefined) entry.reactions = s.reactions;
       if (s.name !== undefined) entry.name = s.name;
       if (s.bot !== undefined) entry.bot = s.bot;
+      if (s.authorId !== undefined) entry.authorId = s.authorId;
       merged.push(entry);
     }
     // Sort complete call/result groups, never individual tool results: a
@@ -639,9 +790,17 @@ export class ChannelContext {
     let t = estimateTokens(systemPrompt);
     if (this.channel) t += estimateTokens(channelIdentityPrompt(this.channel));
     if (this.summary) t += estimateTokens(this.summary);
-    const windowStart = this.entries.length - window;
+    // The admission window counts Discord messages (user entries), not context
+    // entries: one turn appends several entries (rounds, tool results), so an
+    // entry-count window would shrink the visible history as tools get chattier.
+    let userCount = 0;
+    for (const e of this.entries) if (e.role === "user") userCount++;
+    const messageWindowStart = userCount - window;
+    let seen = 0;
     for (let i = 0; i < this.entries.length; i++) {
       const e = this.entries[i];
+      if (e.role === "user") seen++;
+      const inWindow = e.role !== "user" || seen - 1 >= messageWindowStart;
       // The reasoning and the tool calls travel with the request, so they
       // count toward its size.
       if (e.reactions) t += estimateTokens(JSON.stringify(e.reactions));
@@ -657,7 +816,7 @@ export class ChannelContext {
       t += Math.ceil(((e.modelContent ?? e.content).length + (e.reasoning?.length ?? 0) + calls) / 4);
       if (e.attachmentPrompt) {
         t += estimateTokens(e.attachmentPrompt.text) + e.attachmentPrompt.images.length * IMAGE_TOKEN_ESTIMATE;
-      } else if (i >= windowStart) {
+      } else if (inWindow) {
         t += e.attachments.filter(isImageAttachment).length * IMAGE_TOKEN_ESTIMATE;
         if (fileMaxBytes !== undefined) {
           for (const a of e.attachments) {
@@ -719,6 +878,9 @@ export class ChannelContext {
     if (this.revision !== revision) return { ok: false, reason: "changed" };
     if (text.length === 0) return { ok: false, reason: "summarizer" };
     this.summary = text.slice(0, COMPACTION_SUMMARY_MAX_CHARS);
+    // What the summary covers, so the model can tell what period it describes
+    // (and that the newest verbatim entries pick up right after it).
+    this.summaryCoverage = { fromTs: older[0].ts, toTs: older[older.length - 1].ts, entries: older.length };
     this.entries.splice(0, keepStart);
     this.invalidateMeasurement();
     this.changed();
@@ -801,6 +963,7 @@ export class ChannelContext {
     this.trimTo(protectedId, target, systemPrompt, window, fileMaxBytes);
     if (this.estimateTokens(systemPrompt, window, fileMaxBytes) > target && this.summary !== null) {
       this.summary = null;
+      this.summaryCoverage = null;
       this.changed();
     }
   }
@@ -944,7 +1107,10 @@ function sanitizeEntry(raw: unknown): ContextEntry | null {
   }
   if (Array.isArray(e.chunks) && e.chunks.every((c) => typeof c === "string")) entry.chunks = e.chunks as string[];
   if (typeof e.name === "string") entry.name = e.name;
-  if (e.role === "assistant" && typeof e.modelContent === "string") entry.modelContent = e.modelContent;
+  if (typeof e.authorId === "string" && e.authorId.length > 0) entry.authorId = e.authorId;
+  if (typeof e.editedAt === "number" && Number.isFinite(e.editedAt)) entry.editedAt = e.editedAt;
+  if (e.tombstone === true) entry.tombstone = true;
+  if (e.role === "assistant" && typeof e.modelContent === "string" && e.modelContent.length > 0) entry.modelContent = e.modelContent;
   const prompt = e.attachmentPrompt as Partial<AttachmentPrompt> | undefined;
   if (prompt && typeof prompt.key === "string" && typeof prompt.text === "string" &&
       Array.isArray(prompt.images) && prompt.images.every((url) => typeof url === "string" && /^data:image\/(?:png|jpeg|webp|gif);base64,/.test(url))) {
@@ -982,6 +1148,15 @@ export class ChannelContextStore {
     c.onChange = () => this.onChange?.(channelId, c);
     this.byChannel.set(channelId, c);
     return c;
+  }
+
+  /**
+   * Every channel the store holds. A rename touches every conversation the
+   * author ever wrote in, so the caller needs the whole set (and `has`, to
+   * avoid materialising contexts that were never used).
+   */
+  channelIds(): string[] {
+    return [...this.byChannel.keys()];
   }
 
   has(channelId: string): boolean {

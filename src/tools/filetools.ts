@@ -1,4 +1,5 @@
 import type { ToolSpec } from "../llm/client.js";
+import { capResult } from "./cap.js";
 import type { ToolRegistry } from "./executor.js";
 import { argInt, argString } from "./executor.js";
 import { editFile, readFile, writeFile, type FileOpsOptions } from "./file/ops.js";
@@ -34,9 +35,7 @@ export class FileTools {
 
   /** Hard-cap one tool result before it is handed to the model. */
   private cap(text: string): string {
-    return text.length > this.opts.maxResultChars
-      ? `${text.slice(0, this.opts.maxResultChars)}\n…[truncated]`
-      : text;
+    return capResult(text, this.opts.maxResultChars);
   }
 
   /** Read a text file (with offset/limit for large files). */
