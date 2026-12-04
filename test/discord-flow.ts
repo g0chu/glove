@@ -435,7 +435,7 @@ async function run(): Promise<void> {
   const partialIndex = retryPrompt.findIndex((m) => m.role === "assistant" && String(m.content).includes("partial answer before the interruption"));
   assert(partialIndex !== -1, "the partial generation is carried into the retry");
   assert.equal(retryPrompt[partialIndex].reasoningContent, "partial thinking before the interruption", "the partial thinking travels with the carried partial");
-  const metaIndex = retryPrompt.findIndex((m) => m.role === "user" && m.metadata?.kind === "interruption-continuation" && String(m.content).includes("interrupted by activity"));
+  const metaIndex = retryPrompt.findIndex((m) => m.role === "user" && m.metadata?.kind === "interruption-continuation" && String(m.content).includes("interrupted by a new message"));
   assert.equal(metaIndex, partialIndex + 1, "the meta continuation instruction follows the carried partial");
   assert(!entries().some((e) => e.content === "answer 3"));
   assert(!entries().some((e) => String(e.content).includes("partial answer before the interruption")), "the carried partial stays out of the persisted context");

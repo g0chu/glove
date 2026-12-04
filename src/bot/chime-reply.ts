@@ -13,7 +13,7 @@ import { CHIME_TOOL_NAME, chimeTools } from "./chime.js";
  * reply now generated is posted fresh as a standalone message.
  */
 export function interruptionContinuationInstruction(): string {
-  return "Your previous reply attempt was interrupted by activity in this channel (a new message, an edit or a typing indicator) and withdrawn: the preceding assistant message is the partial generation you had produced when it stopped — it was never delivered as a final answer, and no reply for this turn has been posted yet. The conversation above reflects the channel's current state, including everything that arrived or changed since. Continue from the partial generation over the updated conversation: the newer messages may change what you were answering, and the reply you now generate is posted as a fresh standalone message, so make it stand on its own (repeat or rephrase the partial text where it helps). Do not treat the partial text as a delivered answer.";
+  return "Your previous reply attempt was interrupted by a new message in this channel and withdrawn: the preceding assistant message is the partial generation you had produced when it stopped — it was never delivered as a final answer, and no reply for this turn has been posted yet. The conversation above reflects the channel's current state, including everything that arrived or changed since. Continue from the partial generation over the updated conversation: the newer messages may change what you were answering, and the reply you now generate is posted as a fresh standalone message, so make it stand on its own (repeat or rephrase the partial text where it helps). Do not treat the partial text as a delivered answer.";
 }
 
 /**

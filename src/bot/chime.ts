@@ -66,12 +66,12 @@ export type ChimeChat = (messages: ChatMessage[], tools?: ToolSpec[], signal?: A
  * the shared prompt prefix without accumulating rejected responses or instructions.
  * Transient pre-response connection failures get two cancellable delayed retries;
  * HTTP, timeout and permanent connection failures return null and stay silent.
- * An interrupted call (the channel changed while
- * the decision was in flight — the channel-activity interruption) is
- * re-thrown, not swallowed: the turn waits for the channel to go quiet,
- * then discards the decision when a newer message supersedes it (the newer
- * message's own turn decides over the still conversation) or retries it, so
- * a decision interrupted by an edit or a typing indicator is not lost. A
+ * An interrupted call (a new message from another user or bot arrived while
+ * the decision was in flight — the only channel event that interrupts a model
+ * call) is re-thrown, not swallowed: the turn waits for the channel to go
+ * quiet, then discards the decision when a newer message supersedes it (the
+ * newer message's own turn decides over the still conversation) or retries it,
+ * so an interrupted decision is not lost. A
  * context-overflow rejection (the transcript outgrew the model's window
  * since the last measurement) is re-thrown the same way: the turn shrinks
  * the context and retries the decision once, so an overfilled transcript is

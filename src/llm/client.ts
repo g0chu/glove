@@ -324,14 +324,16 @@ export class ModelConnectionError extends Error {
 
 /**
  * A model request aborted by the caller's signal — the channel-activity
- * interruption (index.ts): the channel changed (a new message, an edit, a
- * typing indicator, or deletion) during any model phase, so the in-flight
- * request is cancelled on purpose. Distinct from the request's own timeout
- * (which reports "timed out"): the turn catches it and waits for the
- * channel to go quiet, then discards the turn when a newer turn supersedes
- * it (the newer turn responds to the newest information) or retries it with
- * the updated context (an edit or a typing indicator interrupted the
- * attempt, so nothing else will answer).
+ * interruption (index.ts): a new message from another user or bot (the only
+ * channel event that interrupts) or a channel deletion arrived during any
+ * model phase, so the in-flight request is cancelled on purpose. Edits,
+ * deletions of other messages, reactions and renames only restart the
+ * stillness wait, and typing indicators are not activity at all. Distinct
+ * from the request's own timeout (which reports "timed out"): the turn
+ * catches it and waits for the channel to go quiet, then discards the turn
+ * when a newer turn supersedes it (the newer turn responds to the newest
+ * information) or retries it with the updated context (a newer message
+ * interrupted the attempt, so nothing else will answer).
  */
 export class InterruptedError extends Error {
   constructor() {
