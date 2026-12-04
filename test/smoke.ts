@@ -8317,10 +8317,12 @@ process.exit(0);
   const rendered = await contextToMessages(context, opts);
   assert.equal(rendered.length, 2);
   const parts = rendered[0].content as ContentPart[];
-  assert(parts.some((p) => p.type === "text" && p.text.includes("thumbs up (👍) × 3")));
+  assert(parts.some((p) => p.type === "text" && p.text.includes("thumbs up 👍 ×3")));
   assert.equal(parts.filter((p) => p.type === "image_url").length, 2);
   assert.equal(downloads, 3);
-  assert(JSON.stringify(rendered[1]).includes("on message 3"));
+  // Reactions carry no message reference — no id (raw or hashed) in the prompt.
+  assert(JSON.stringify(rendered[1]).includes("[reactions: thumbs up 👍 ×3]"));
+  assert(!JSON.stringify(rendered[1]).includes("on message"));
   assert.equal(context.find("1")?.content, "an old message");
   const restored = ChannelContext.restore(context.serialize());
   assert.deepEqual(await contextToMessages(restored, opts), rendered);

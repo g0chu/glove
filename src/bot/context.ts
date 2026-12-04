@@ -589,11 +589,16 @@ export async function contextToMessages(
       lastUserDay = key;
       text = marker === null ? `${timeLabel(e.ts)} ${text}` : `${marker}\n${timeLabel(e.ts)} ${text}`;
     }
+    // Reactions render on their own message's entry, so they carry no
+    // message reference (the snowflake would be pure prompt noise) — one
+    // compact summary line plus any picture-unavailable notes.
     const reactionLines: string[] = [];
     const reactionParts: ContentPart[] = [];
-    for (const [messageId, reactions] of Object.entries(e.reactions ?? {})) {
+    const reactionSummaries: string[] = [];
+    for (const reactions of Object.values(e.reactions ?? {})) {
       for (const reaction of reactions) {
-        reactionLines.push(`[reaction on message ${messageId}: ${reaction.name} (${reaction.emoji}) × ${reaction.count}]`);
+        const label = reaction.name === reaction.emoji ? reaction.emoji : `${reaction.name} ${reaction.emoji}`;
+        reactionSummaries.push(`${label} ×${reaction.count}`);
         if (opts.enableImages) {
           const key = JSON.stringify([reaction.id ?? reaction.emoji, opts.imagesMaxBytes, !!opts.imageFetch, reactionImageUrl(reaction)]);
           if (!Object.hasOwn(e.reactionImages ?? {}, key)) {
@@ -602,12 +607,13 @@ export async function contextToMessages(
           const image = e.reactionImages?.[key];
           if (image) {
             // Interleaved text identifies each picture even when several emojis react to one message.
-            reactionParts.push({ type: "text", text: `Reaction emoji picture: ${reaction.name} on message ${messageId}` });
+            reactionParts.push({ type: "text", text: `Reaction emoji picture: ${reaction.name}` });
             reactionParts.push({ type: "image_url", image_url: { url: image } });
           } else reactionLines.push(`[emoji picture unavailable: ${reaction.name}]`);
         }
       }
     }
+    if (reactionSummaries.length > 0) reactionLines.unshift(`[reactions: ${reactionSummaries.join(", ")}]`);
     const body = [text, attachmentText, ...reactionLines].filter((s) => s.length > 0).join("\n");
     // An assistant entry that requested tools carries them even when it has
     // no text (the model answered with calls only) — the history must not
