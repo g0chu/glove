@@ -2176,6 +2176,22 @@ process.exit(0);
     assert.equal(extras[1], '*[sticker "party wave"]*');
     assert.equal(extras[2], "*[poll: Which release?]*");
     assert.equal(extras[3], "*[reply to message 999]*");
+    // A reply names its author: a bare snowflake is uninterpretable to the model,
+    // so "reply to 9182736421591234" said nothing about what was being answered.
+    assert.deepEqual(
+      nonTextExtras({ reference: { messageId: "999" }, repliedUser: { id: "7", username: "alice" } }),
+      ["*[reply to alice's message]*"],
+    );
+    // Discord omits `referenced_message` on older, cached or edited payloads: the
+    // note falls back to the id rather than disappearing.
+    assert.deepEqual(
+      nonTextExtras({ reference: { messageId: "999" }, repliedUser: null }),
+      ["*[reply to message 999]*"],
+    );
+    assert.deepEqual(
+      nonTextExtras({ reference: { messageId: "999" }, repliedUser: { id: "7", username: "  " } }),
+      ["*[reply to message 999]*"],
+    );
     // An embed with nothing to say still says something happened.
     assert.deepEqual(nonTextExtras({ embeds: [{}] }), ["*[embed]*"]);
     assert.deepEqual(nonTextExtras({}), []);

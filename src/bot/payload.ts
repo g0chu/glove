@@ -23,6 +23,11 @@ export interface NonTextPayload {
   stickers?: { values(): Iterable<{ name: string }> } | null;
   poll?: { question?: { text?: string | null } | null } | null;
   reference?: { messageId?: string | null } | null;
+  /**
+   * The author of the replied-to message, when Discord sent it (`referenced_message`).
+   * Absent on older, cached or edited payloads — the note then falls back to the id.
+   */
+  repliedUser?: { id: string; username: string } | null;
 }
 
 /** Mention sources a message or sync can resolve names and tokens from. */
@@ -60,7 +65,16 @@ export function nonTextExtras(m: NonTextPayload): string[] {
   const question = m.poll?.question?.text?.trim();
   if (question !== undefined && question.length > 0) out.push(`*[poll: ${clip(question)}]*`);
   const referenced = m.reference?.messageId;
-  if (typeof referenced === "string" && referenced.length > 0) out.push(`*[reply to message ${referenced}]*`);
+  if (typeof referenced === "string" && referenced.length > 0) {
+    // Name the author when Discord sent one: a bare snowflake is uninterpretable
+    // to the model, so "reply to 9182736421591234" told it nothing about what was
+    // being responded to, while "reply to Alice's message" says who. The id stays
+    // as the fallback so the note never disappears.
+    const who = m.repliedUser?.username?.trim();
+    out.push(who !== undefined && who.length > 0
+      ? `*[reply to ${who}'s message]*`
+      : `*[reply to message ${referenced}]*`);
+  }
   return out;
 }
 
