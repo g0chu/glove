@@ -35,7 +35,7 @@ import {
 import { COMPACT_OUTPUT_RESERVE_TOKENS, LlamaMetrics, TurnTokens, deriveCompactionBudget, type ChatFn } from "./llm/metrics.js";
 import { loadConfig } from "./config.js";
 import { errMsg, log } from "./log.js";
-import { formatToolCall } from "./tools/activity.js";
+import { activityLines } from "./tools/activity.js";
 import { buildTools } from "./tools/index.js";
 import { connectMcpServers } from "./tools/mcp.js";
 import { runToolTurn, type ToolRound, type ToolTurnOutcome } from "./tools/loop.js";
@@ -816,8 +816,11 @@ async function main(): Promise<void> {
                 // edit it in place — interleaved with the thinking lines in
                 // the order they happened). The calls and results are
                 // recorded in the channel context when the turn ends
-                // (onRoundComplete), so the model's history keeps them.
-                await writer.appendActivityLines(calls.map(formatToolCall));
+                // (onRoundComplete), so the model's history keeps them. The
+                // local chime call is not activity (its arguments are the
+                // model's own deliberation) and gets no line — see
+                // activityLines.
+                await writer.appendActivityLines(activityLines(calls));
               },
               onRoundComplete: (round) => {
                 archive.record("round.finished", { ...scope, round: rounds.length }, { round, delivery: roundSettled[rounds.length] ?? null });

@@ -1,4 +1,5 @@
 import { sanitizeForDiscord, truncateActivityContent } from "../bot/format.js";
+import { CHIME_TOOL_NAME } from "../bot/chime.js";
 import type { ToolCall } from "../llm/client.js";
 import { parseToolArgs } from "./executor.js";
 
@@ -51,6 +52,20 @@ export function formatToolCall(call: ToolCall): string {
     detail = `(${shown.join(", ")}${names.length > 2 ? ", …" : ""})`;
   }
   return sanitizeForDiscord(`${iconFor(call.name)} *${call.name}${detail}*`);
+}
+
+/**
+ * The activity lines for one round's calls, in call order.
+ *
+ * The local `chime` call is dropped: it is the bot's own decision plumbing
+ * (a reply-side acknowledgment handled in-process, not work the user asked
+ * for) and its arguments are the model's deliberation about whether to
+ * speak — posting it would put that internal reasoning in the channel (and
+ * its reason is truncated mid-sentence). Everything else formats as usual;
+ * a chime-only round yields no lines, so nothing is posted for it.
+ */
+export function activityLines(calls: ToolCall[]): string[] {
+  return calls.filter((call) => call.name !== CHIME_TOOL_NAME).map(formatToolCall);
 }
 
 /**

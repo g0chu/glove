@@ -68,7 +68,7 @@ import { fetchMessageFiles, fenceFor, isProbablyText, type FileFetch } from "../
 import { buildChannelContext, compactChannelContext, refreshChannelIdentity, contextToMessages, dayMarker, mergeDiscordHistory, prefixEndIndex, syncMessageUpdate, timeLabel, type ContextOptions, type MessageLike } from "../src/bot/context.js";
 import { ToolRegistry, executeToolCalls, parseToolArgs, argString, argOptionalString, argInt } from "../src/tools/executor.js";
 import { runToolTurn, type ToolRound } from "../src/tools/loop.js";
-import { formatToolCall } from "../src/tools/activity.js";
+import { formatToolCall, activityLines } from "../src/tools/activity.js";
 import { buildTools } from "../src/tools/index.js";
 import { connectMcpServer, connectMcpServers } from "../src/tools/mcp.js";
 import { resolveUrl } from "../src/tools/web/ssrf.js";
@@ -4619,6 +4619,22 @@ process.exit(0);
   // JSON-escaped backslash: the parsed query value is the LaTeX `$\alpha$`
   assert.equal(formatToolCall({ id: "d2", name: "web_search", arguments: '{"query":"$x^2$ and $\\\\alpha$"}' }), '🔎 *web_search(query="x² and α")*', "math in args sanitized");
   ok("activity: one line per call, args truncated, asterisks dropped, math sanitized");
+
+  // The local chime call is the bot's own decision plumbing: its arguments
+  // are the model's deliberation about whether to speak, so it never becomes
+  // an activity line (a reply-side chime used to post its reason to the
+  // channel, truncated mid-sentence).
+  assert.deepEqual(
+    activityLines([
+      { id: "c1", name: "chime", arguments: '{"respond":false,"reason":"Already delivered the acknowledgment and reply"}' },
+      { id: "c2", name: "web_search", arguments: '{"query":"patmos"}' },
+    ]),
+    ['🔎 *web_search(query="patmos")*'],
+    "the chime call is dropped, the round's real calls still get their lines",
+  );
+  assert.deepEqual(activityLines([{ id: "c3", name: "chime", arguments: '{"respond":true,"reason":"continue"}' }]), [], "a chime-only round posts no line");
+  assert.deepEqual(activityLines([]), [], "no calls, no lines");
+  ok("activity: the local chime call never becomes an activity line");
 
   // The turn's whole tool activity lives in a single message (posted by the
   // first round, edited in place by every later round — a round's calls

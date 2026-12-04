@@ -368,6 +368,11 @@ async function run(): Promise<void> {
       assert.equal(requests.length, beforeInterrupt + 3, "retained tool work continues without replaying the tool");
 
     }
+    // The reply-side chime acknowledgment is internal plumbing: its call
+    // never becomes an activity line, so the model's decision reason never
+    // reaches the channel (it used to post 🔧 *chime(respond=false, reason=…)*).
+    assert(![...history.values()].some((m) => m.author.bot && String(m.content).includes("chime(")),
+      "no reply-side chime call is posted as an activity line");
     process.emit("SIGTERM");
     return;
   }
