@@ -247,6 +247,43 @@ function convertMath(inner: string): string {
 const MATHISH_RE = /\\[a-zA-Z]|[_^]/;
 
 /**
+ * Code regions: fenced blocks (``` or ~~~, closed) and inline `code`. The
+ * math rewrite never runs inside them — a shell snippet or a code example is
+ * full of `$` and `_` that look like math to a naive scan, and rewriting one
+ * changes what the model actually wrote.
+ */
+const CODE_REGION_RE = /(`{3,}[\s\S]*?`{3,}|~{3,}[\s\S]*?~{3,}|`[^`\n]+?`)/g;
+
+/** Split model output into code and prose regions, in order. */
+function splitCodeRegions(text: string): Array<{ code: boolean; text: string }> {
+  const parts: Array<{ code: boolean; text: string }> = [];
+  let last = 0;
+  for (const match of text.matchAll(CODE_REGION_RE)) {
+    const index = match.index ?? 0;
+    if (index > last) parts.push({ code: false, text: text.slice(last, index) });
+    parts.push({ code: true, text: match[0] });
+    last = index + match[0].length;
+  }
+  if (last < text.length) parts.push({ code: false, text: text.slice(last) });
+  return parts;
+}
+
+/**
+ * Is this `$...$` span math? Money ("$5 and $10") fails MATHISH_RE. Two more
+ * code shapes must fail too, or the rewrite eats the `$` and silently changes
+ * the text:
+ * - a span opening like a shell parameter expansion (`${user_name}`) — the
+ *   braces belong to the variable, not to a braced LaTeX subscript;
+ * - a span closing straight into a word (`$SCRIPT_NAME $ARGS`) — the pair is
+ *   a delimiter between two shell names, not inline math.
+ */
+function looksLikeMath(inner: string, after: string): boolean {
+  if (!MATHISH_RE.test(inner)) return false;
+  if (inner.startsWith("{")) return false;
+  return !/^[0-9A-Za-z_{]/.test(after);
+}
+
+/**
  * How many characters of model-provided content a one-line Discord activity
  * message shows before truncating. Shared by the tool-call activity lines
  * (tools/activity.ts) and the thinking terminal line (bot/writer.ts) so all
@@ -268,9 +305,16 @@ export function truncateActivityContent(s: string): string {
  */
 export function sanitizeForDiscord(text: string): string {
   if (!text.includes("$")) return text;
+  // Code is never rewritten; only prose runs the math conversion.
+  return splitCodeRegions(text)
+    .map((part) => (part.code ? part.text : convertMathRegions(part.text)))
+    .join("");
+}
+
+/** Convert the `$$…$$` and `$…$` math in one prose region. */
+function convertMathRegions(text: string): string {
   let s = text.replace(/\$\$([\s\S]+?)\$\$/g, (_m, inner: string) => convertMath(inner));
-  s = s.replace(/\$([^\n$]+?)\$/g, (m, inner: string) =>
-    MATHISH_RE.test(inner) ? convertMath(inner) : m,
+  return s.replace(/\$([^\n$]+?)\$/g, (m, inner: string, offset: number, whole: string) =>
+    looksLikeMath(inner, whole.slice(offset + m.length)) ? convertMath(inner) : m,
   );
-  return s;
 }

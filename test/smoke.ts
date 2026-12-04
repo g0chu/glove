@@ -1777,6 +1777,17 @@ process.exit(0);
   assert.equal(sanitizeForDiscord("$$\\text{VO}_2 = \\text{CO} \\times a$$"), "VO₂ = CO × a");
   assert.equal(sanitizeForDiscord("$\\label{eq1} y$"), "y");
   ok("format: LaTeX math converted to Unicode, non-math $ left alone");
+
+  // Shell/template `$`-variables are code, not math: the rewrite must not eat
+  // their `$` or rewrite their `_` (it used to turn `${user_name}` into
+  // `userₙame` and `$SCRIPT_NAME $ARGS` into `SCRIPT_NAMEARGS`).
+  assert.equal(sanitizeForDiscord("${user_name} and ${item_count}"), "${user_name} and ${item_count}");
+  assert.equal(sanitizeForDiscord("$SCRIPT_NAME $ARGS"), "$SCRIPT_NAME $ARGS");
+  assert.equal(sanitizeForDiscord("run `$x^2$` now"), "run `$x^2$` now", "inline code is never rewritten");
+  assert.equal(sanitizeForDiscord("```\n$a_b = 2\n```"), "```\n$a_b = 2\n```");
+  // A braced subscript outside code is still math.
+  assert.equal(sanitizeForDiscord("the value $x_{ab}$ here"), "the value x_ab here");
+  ok("format: $-variables in code survive the math rewrite");
 }
 
 // --------------------------------------------------------------- images --
