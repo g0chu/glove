@@ -38,8 +38,29 @@ export function chimeReplyChat(chat: ChatFn): ChatFn {
       log.warn("reply endpoint rejected chime tool metadata; retrying without tools");
       result = await chat(messages, callbacks, undefined, signal, options);
     }
-    return result;
+    return dropDecisionOnlyChime(result);
   };
+}
+
+/**
+ * A reply-side chime call is the model re-deciding mid-answer: the decision
+ * belongs to the phase that asked for it, not to a reply already underway.
+ * When such a call is the round's ONLY call and the round already produced
+ * its reply text, the call is dropped so the round ends the turn with that
+ * text — executing it would run another model round, and that round's text
+ * lands in the channel as a second reply after the first ("The reply above
+ * stands complete — … Nothing further to add."). The raw response is
+ * archived before this wrapper, so the audit trail keeps the call.
+ *
+ * A textless chime-only round still executes (its acknowledgment continues
+ * the reply the model goes on to write), and a chime call beside a real tool
+ * call still executes with it.
+ */
+function dropDecisionOnlyChime(result: ChatResult): ChatResult {
+  if (result.toolCalls.length === 0 || result.content.trim() === "") return result;
+  if (result.toolCalls.some((call) => call.name !== CHIME_TOOL_NAME)) return result;
+  log.info("reply-side chime call dropped; the round's text stands as the reply");
+  return { ...result, toolCalls: [] };
 }
 
 /** Only the client's explicit HTTP 400/422 tool-compatibility rejections qualify. */

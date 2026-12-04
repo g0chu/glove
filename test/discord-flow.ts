@@ -293,12 +293,13 @@ async function run(): Promise<void> {
     assert(retriedYes.some((m) => m.toolCalls?.some((call) => call.id === "retry-yes")), "the interrupted turn's YES decision stays in history");
     assert(retriedYes.some((m) => String(m.content).includes("edited while the reply was in flight")), "the edit reached the model without an interruption");
     assert(retriedYes.some((m) => String(m.content).includes("a newer ambient interrupts the reply")));
-    // A mention turn with an executed tool round: the round's narration
-    // settles, the reply streams partial text and thinking, and a newer
-    // ambient message interrupts. An ambient message does not supersede a
-    // mention — the turn retries, and the retry carries the recorded round
-    // (its call and result) first, then the partial generation (its
-    // thinking travels with it) and the meta instruction.
+    // A mention turn with an executed tool round: the round's acknowledgment
+    // executes (a textless chime-only round keeps its call — only a call
+    // beside reply text is dropped), the reply streams partial text and
+    // thinking, and a newer ambient message interrupts. An ambient message
+    // does not supersede a mention — the turn retries, and the retry carries
+    // the recorded round (its call and result) first, then the partial
+    // generation (its thinking travels with it) and the meta instruction.
     duringChat = async () => {
       duringChat = async (signal, callbacks) => {
         callbacks?.onReasoning?.("thinking after the tool round");
@@ -309,7 +310,7 @@ async function run(): Promise<void> {
         throw new InterruptedError();
       };
       return {
-        content: "narration before the tool",
+        content: "",
         reasoning: "narration reasoning",
         toolCalls: [{ id: "mention-round-chime", name: "chime", arguments: '{"respond":true,"reason":"acknowledged"}' }],
       };
@@ -367,6 +368,22 @@ async function run(): Promise<void> {
       await advance(10000);
       assert.equal(requests.length, beforeInterrupt + 3, "retained tool work continues without replaying the tool");
 
+    }
+    // A chime call that is the round's only call, next to the round's reply
+    // text, ends the turn with that text: it used to execute and run another
+    // round, whose text posted as a second reply after the first.
+    {
+      const count = requests.length;
+      const botMessages = (): number => [...history.values()].filter((m) => m.author.bot).length;
+      const before = botMessages();
+      duringChat = async () => ({
+        content: "a chime call beside a reply text stands alone",
+        toolCalls: [{ id: "solo-reply-chime", name: "chime", arguments: '{"respond":false,"reason":"already delivered"}' }],
+      });
+      create("980", "<@bot> answer once, with a stray chime call");
+      await advance(9999);
+      assert.equal(requests.length, count + 1, "the stray chime call does not spawn another round");
+      assert.equal(botMessages() - before, 1, "the reply posts once, with no second reply after it");
     }
     // The reply-side chime acknowledgment is internal plumbing: its call
     // never becomes an activity line, so the model's decision reason never

@@ -1516,6 +1516,52 @@ process.exit(0);
   assert.equal(requests, 2, "compatibility fallback is bounded too");
   ok("chime reply: tool-free endpoints can answer mentions with one compatibility fallback");
 
+  // A chime call that is the round's only call, next to the round's reply
+  // text, ends the turn with that text: executing it would run another model
+  // round, and that round's text posts as a second reply after the first.
+  {
+    let requests = 0;
+    let executions = 0;
+    const registry = new ToolRegistry()
+      .register(CHIME_TOOL_SPEC, async (args) => { executions++; return executeReplyChime(args); });
+    const messages: ChatMessage[] = [{ role: "user", content: "Alice: @Glove answer" }];
+    const rounds: ToolRound[] = [];
+    const chat = chimeReplyChat(async () => {
+      requests++;
+      return requests === 1
+        ? { content: "the reply that stands", reasoning: "answered",
+            toolCalls: [{ id: "solo", name: "chime", arguments: '{"respond":false,"reason":"already delivered"}' }] }
+        : { content: "a second reply that must never happen", toolCalls: [] };
+    });
+    const outcome = await runToolTurn(messages, {
+      registry, maxRounds: 4, chat, onRoundComplete: (round) => { rounds.push(round); },
+    });
+    assert.equal(requests, 1, "the decision-only chime call ends the round instead of spawning one");
+    assert.equal(executions, 0, "nothing executes for a dropped call");
+    assert.equal(outcome.content, "the reply that stands");
+    assert.equal(outcome.toolRounds, 0);
+    assert.equal(outcome.reasoning, "answered", "the round's reasoning still reaches the caller");
+    assert.deepEqual(rounds, [], "no round is recorded for a dropped call");
+    assert.equal(messages.length, 1, "no assistant/tool messages are appended");
+    // A textless chime-only round still executes: the acknowledgment continues
+    // the reply the model goes on to write.
+    requests = 0;
+    executions = 0;
+    const textless = await runToolTurn(structuredClone(messages), {
+      registry, maxRounds: 4,
+      chat: chimeReplyChat(async () => {
+        requests++;
+        return requests === 1
+          ? { content: "", toolCalls: [{ id: "solo", name: "chime", arguments: '{"respond":false,"reason":"quiet"}' }] }
+          : { content: "the reply after the acknowledgment", toolCalls: [] };
+      }),
+    });
+    assert.equal(requests, 2);
+    assert.equal(executions, 1, "a textless chime-only round still executes its acknowledgment");
+    assert.equal(textless.content, "the reply after the acknowledgment");
+    ok("chime reply: a chime call beside the round's text ends the turn; a textless one still executes");
+  }
+
   for (const failure of [
     new InterruptedError(),
     new Error("model request timed out"),
